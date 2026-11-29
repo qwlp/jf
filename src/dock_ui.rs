@@ -1,0 +1,816 @@
+use super::*;
+use dock::{Axis, Edge, Node, Tab};
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+#[derive(Clone, Copy)]
+struct DraggedTab {
+    tab: Tab,
+}
+struct TabPreview {
+    label: String,
+    theme: Theme,
+}
+impl Render for TabPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded(px(4.))
+            .bg(self.theme.color("selection"))
+            .text_color(self.theme.color("foreground"))
+            .font_family(self.theme.font.clone())
+            .child(self.label.clone())
+    }
+}
+impl Debugger {
+    pub fn persist_layout(&mut self) {
+        if let Some(path) = &self.layout_path {
+            if let Err(e) = self.layout.save(path) {
+                self.status = format!("Cannot save layout: {e}");
+            }
+        }
+    }
+    fn dock_tab(&mut self, pane: u64, tab: Tab, edge: Edge, before: Option<Tab>) {
+        if self.layout.move_tab(tab, pane, edge, before) {
+            self.focused_dock = self.layout.root.pane_for(tab).unwrap_or(pane);
+            self.persist_layout();
+        }
+        self.dragging_tab = false;
+    }
+    fn dock_tab_button(
+        &self,
+        pane: u64,
+        tab: Tab,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = if tab == Tab::Source {
+            std::path::Path::new(&self.source_path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            tab.label().into()
+        };
+        let icon_name = match tab {
+            Tab::Source => "file",
+            Tab::Disassembly => "code",
+            Tab::Targets | Tab::Threads => "link",
+            Tab::CallStack => "stack",
+            Tab::Output => "terminal",
+            Tab::Breakpoints => "bug",
+            _ => "eye",
+        };
+        let entity = cx.entity();
+        let theme = self.theme.clone();
+        let preview = title.clone();
+        div()
+            .debug_selector(|| format!("tab-{tab:?}"))
+            .id(SharedString::from(format!("dock-tab-{pane}-{tab:?}")))
+            .h(px(31.))
+            .mt(px(4.))
+            .mx(px(1.))
+            .px_2()
+            .flex_shrink_0()
+            .max_w(px(240.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded_t(px(5.))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1()
+            .border_color(self.theme.color(if active && self.focused_dock == pane {
+                "accent"
+            } else {
+                "selection"
+            }))
+            .bg(self.theme.color(if active {
+                "background"
+            } else {
+                "dark_background"
+            }))
+            .text_color(
+                self.theme
+                    .color(if active { "foreground" } else { "muted" }),
+            )
+            .cursor_grab()
+            .hover(|s| s.bg(self.theme.color("lighter_background")))
+            .child(self.icon(icon_name).size(px(13.)))
+            .child(div().min_w_0().truncate().child(title))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.layout.activate(tab);
+                s.focused_dock = pane;
+                if tab == Tab::Threads {
+                    s.inspect("threads");
+                }
+                s.persist_layout();
+                cx.notify();
+            }))
+            .on_drag(DraggedTab { tab }, move |_, _, _, cx| {
+                entity.update(cx, |s, cx| {
+                    s.dragging_tab = true;
+                    cx.notify();
+                });
+                cx.new(|_| TabPreview {
+                    label: preview.clone(),
+                    theme: theme.clone(),
+                })
+            })
+            .on_drop(cx.listener(move |s, drag: &DraggedTab, _, cx| {
+                s.dock_tab(pane, drag.tab, Edge::Center, Some(tab));
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+    fn drop_zone(
+        &self,
+        pane: u64,
+        edge: Edge,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let accent = self.theme.color("accent");
+        div()
+            .debug_selector(|| format!("zone-{pane}-{edge:?}"))
+            .id(SharedString::from(format!("drop-{pane}-{edge:?}")))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .justify_center()
+            .items_center()
+            .border_1()
+            .border_color(accent)
+            .bg(blend(self.theme.color("dark_background"), accent, 0.12))
+            .text_color(self.theme.color("foreground"))
+            .child(label)
+            .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(accent))
+            .on_drop(cx.listener(move |s, drag: &DraggedTab, _, cx| {
+                s.dock_tab(pane, drag.tab, edge, None);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+    }
+    fn render_dock_node(&mut self, node: &Node, rect: Rect, cx: &mut Context<Self>) -> AnyElement {
+        match node {
+            Node::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let gap = 5.;
+                let horizontal = *axis == Axis::Horizontal;
+                let length = if horizontal { rect.w } else { rect.h };
+                let first_length = ((length - gap) * ratio).max(0.);
+                let second_length = (length - gap - first_length).max(0.);
+                let (a, b) = if horizontal {
+                    (
+                        Rect {
+                            w: first_length,
+                            ..rect
+                        },
+                        Rect {
+                            x: rect.x + first_length + gap,
+                            w: second_length,
+                            ..rect
+                        },
+                    )
+                } else {
+                    (
+                        Rect {
+                            h: first_length,
+                            ..rect
+                        },
+                        Rect {
+                            y: rect.y + first_length + gap,
+                            h: second_length,
+                            ..rect
+                        },
+                    )
+                };
+                let first = self.render_dock_node(first, a, cx);
+                let second = self.render_dock_node(second, b, cx);
+                let split = *id;
+                let axis = *axis;
+                div()
+                    .w(px(rect.w))
+                    .h(px(rect.h))
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .when(!horizontal, |s| s.flex_col())
+                    .child(first)
+                    .child(
+                        div()
+                            .id(("dock-divider", split))
+                            .debug_selector(|| format!("divider-{split}"))
+                            .flex_shrink_0()
+                            .w(px(if horizontal { gap } else { rect.w }))
+                            .h(px(if horizontal { rect.h } else { gap }))
+                            .cursor(if horizontal {
+                                CursorStyle::ResizeLeftRight
+                            } else {
+                                CursorStyle::ResizeUpDown
+                            })
+                            .hover(|s| s.bg(self.theme.color("accent")))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, _, _, cx| {
+                                    s.split_drag = Some((split, axis, rect));
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(second)
+                    .into_any_element()
+            }
+            Node::Pane { id, tabs, active } => {
+                let pane = *id;
+                let active = *active;
+                let scroll = self.tab_scrolls.entry(pane).or_default().clone();
+                let signature = (tabs.clone(), active, rect.w as u32);
+                if self.tab_headers.get(&pane) != Some(&signature) {
+                    if let Some(index) = tabs.iter().position(|t| *t == active) {
+                        scroll.scroll_to_item(index);
+                    }
+                    self.tab_headers.insert(pane, signature);
+                }
+
+                let header = tabs
+                    .iter()
+                    .map(|tab| self.dock_tab_button(pane, *tab, *tab == active, cx))
+                    .collect::<Vec<_>>();
+                let content = self.render_dock_content(active, rect, cx);
+                let dragging = self.dragging_tab && cx.has_active_drag();
+                div()
+                    .id(("dock-pane", pane))
+                    .w(px(rect.w))
+                    .h(px(rect.h))
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            s.focused_dock = pane;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id(("dock-tabs", pane))
+                            .debug_selector(|| format!("header-{pane}"))
+                            .track_scroll(&scroll)
+                            .w_full()
+                            .min_w_0()
+                            .h(px(36.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_end()
+                            .overflow_x_scroll()
+                            .overflow_y_hidden()
+                            .children(header)
+                            .on_drop(cx.listener(move |s, drag: &DraggedTab, _, cx| {
+                                s.dock_tab(pane, drag.tab, Edge::Center, None);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(self.theme.color("selection"))
+                            .bg(self.theme.color("background"))
+                            .child(content)
+                            .when(dragging, |s| {
+                                s.child(
+                                    div()
+                                        .absolute()
+                                        .size_full()
+                                        .p_2()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().h(relative(0.22)).flex().child(
+                                            self.drop_zone(pane, Edge::Top, "Split above", cx),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .flex()
+                                                .gap_1()
+                                                .child(div().w(relative(0.22)).flex().child(
+                                                    self.drop_zone(pane, Edge::Left, "←", cx),
+                                                ))
+                                                .child(self.drop_zone(
+                                                    pane,
+                                                    Edge::Center,
+                                                    "Add tab here",
+                                                    cx,
+                                                ))
+                                                .child(div().w(relative(0.22)).flex().child(
+                                                    self.drop_zone(pane, Edge::Right, "→", cx),
+                                                )),
+                                        )
+                                        .child(div().h(relative(0.22)).flex().child(
+                                            self.drop_zone(pane, Edge::Bottom, "Split below", cx),
+                                        )),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+    fn render_dock_content(&mut self, tab: Tab, rect: Rect, cx: &mut Context<Self>) -> AnyElement {
+        match tab {
+            Tab::Source => {
+                self.tab = "Source".into();
+                self.editor_width = (rect.w - 2.).max(0.);
+                let editor = self.source_editor(cx).into_any_element();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .when(self.path_open, |s| {
+                        s.child(
+                            div()
+                                .p_1()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().child(self.fields[6].clone()))
+                                .child(self.control("file", "Load", "open", cx)),
+                        )
+                    })
+                    .child(editor)
+                    .child(
+                        div()
+                            .h(px(22.))
+                            .flex_shrink_0()
+                            .px_2()
+                            .text_xs()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(self.theme.color("muted"))
+                            .child(self.source_path.clone()),
+                    )
+                    .into_any_element()
+            }
+            Tab::Disassembly => {
+                self.disasm_width = (rect.w - 2.).max(0.);
+                self.disassembly_pane(0., cx).into_any_element()
+            }
+            Tab::NativeAssembly => self.native_pane(cx).into_any_element(),
+            Tab::Targets => self.rad_targets(0., cx).into_any_element(),
+            Tab::Locals | Tab::Watch => {
+                self.inspector_tab = tab.label().into();
+                let previous = self.sidebar_width;
+                self.sidebar_width = rect.w;
+                let result = self.value_table(cx).into_any_element();
+                self.sidebar_width = previous;
+                result
+            }
+            Tab::Output => self.rad_output(cx).into_any_element(),
+            Tab::Breakpoints => self.breakpoint_table(cx).into_any_element(),
+            Tab::CallStack => self.dock_stack(cx),
+            Tab::Threads => self.dock_threads(cx),
+        }
+    }
+    fn dock_stack(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(self.column_header("Frame", "Function / location"))
+            .child(
+                div()
+                    .id("stack-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .children(ui::parse_stack(&self.text("where")).into_iter().map(
+                        |(index, description)| {
+                            div()
+                                .id(("frame", index))
+                                .h(px(27.))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .bg(self.theme.color(if index == self.selected_frame {
+                                    "lighter_background"
+                                } else {
+                                    "background"
+                                }))
+                                .hover(|s| s.bg(self.theme.color("selection")))
+                                .child(
+                                    div()
+                                        .w(px(64.))
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .text_color(self.theme.color("accent"))
+                                        .child(format!(
+                                            "{} {index}",
+                                            if index == self.selected_frame {
+                                                "›"
+                                            } else {
+                                                " "
+                                            }
+                                        )),
+                                )
+                                .child(div().px_3().child(description))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.select_frame(index);
+                                    cx.notify();
+                                }))
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+    fn dock_threads(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.column_header("Thread ID", "Name / state"))
+            .child(
+                div()
+                    .id("threads-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .children(
+                        ui::parse_threads(&self.text("threads"))
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (id, name))| {
+                                let thread = id.clone();
+                                div()
+                                    .id(("thread", i))
+                                    .h(px(27.))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(self.theme.color("lighter_background")))
+                                    .child(div().w(px(80.)).flex_shrink_0().px_3().child(id))
+                                    .child(div().px_3().child(name))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.send(&format!("thread {thread}"));
+                                        s.selected_frame = 1;
+                                        s.refresh_stop();
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Debugger {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rect = Rect {
+            x: 4.,
+            y: 39.,
+            w: (f32::from(window.viewport_size().width) - 8.).max(0.),
+            h: (f32::from(window.viewport_size().height) - 68.).max(0.),
+        };
+        let root = self.layout.root.clone();
+        let workspace = self.render_dock_node(&root, rect, cx);
+        div()
+            .relative()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(self.theme.color("dark_background"))
+            .text_color(self.theme.color("foreground"))
+            .font_family(self.theme.font.clone())
+            .text_size(px(14.))
+            .on_action(cx.listener(|s, _: &OpenFile, _, cx| {
+                s.show_file_picker(cx);
+            }))
+            .on_action(cx.listener(|s, _: &ZoomIn, _, cx| {
+                s.set_text_zoom(s.text_zoom + 0.1, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ZoomOut, _, cx| {
+                s.set_text_zoom(s.text_zoom - 0.1, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ResetZoom, _, cx| {
+                s.set_text_zoom(1., cx);
+            }))
+            .child(self.zoom_wheel_listener(cx))
+            .on_action(cx.listener(|s, _: &NativeLine, _, cx| {
+                if s.native.session.is_some() {
+                    s.act("native-line", cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &NativeReturn, _, cx| {
+                if s.native.session.is_some() {
+                    s.act("native-return", cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &NativeRunTo, _, cx| {
+                if s.native.session.is_some() {
+                    s.act("native-run-to", cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &Continue, _, cx| {
+                if s.session.is_none() && s.native.session.is_none() {
+                    s.act("launch", cx);
+                } else {
+                    s.act("cont", cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &StepOver, _, cx| {
+                s.act("next", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &StepInto, _, cx| {
+                s.act("step", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &StepInstruction, _, cx| {
+                s.act("stepi", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &StepOut, _, cx| {
+                s.act("step up", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &Pause, _, cx| {
+                s.act("suspend", cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &SendCommand, window, cx| {
+                let action = if s.fields[7].focus_handle(cx).is_focused(window) {
+                    if s.native.session.is_some() {
+                        "native-method"
+                    } else {
+                        "native-launch"
+                    }
+                } else if s.fields[6].focus_handle(cx).is_focused(window) {
+                    "open"
+                } else if s.fields[4].focus_handle(cx).is_focused(window) {
+                    "watch"
+                } else {
+                    "send"
+                };
+                s.act(action, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &DismissMenu, _, cx| {
+                s.menu = None;
+                s.dragging_tab = false;
+                cx.notify();
+            }))
+            .on_scroll_wheel(cx.listener(|s, _, _, _| s.scroll_motion = None))
+            .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
+                if let Some((id, axis, rect)) = s.split_drag {
+                    let ratio = if axis == Axis::Horizontal {
+                        (f32::from(event.position.x) - rect.x) / rect.w
+                    } else {
+                        (f32::from(event.position.y) - rect.y) / rect.h
+                    };
+                    s.layout.resize(id, ratio);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.split_drag.take().is_some() {
+                        s.persist_layout();
+                    }
+                    s.dragging_tab = false;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.split_drag.take().is_some() {
+                        s.persist_layout();
+                    }
+                    s.dragging_tab = false;
+                    cx.notify();
+                }),
+            )
+            .child(self.rad_menu_bar(cx))
+            .child(
+                div()
+                    .p(px(4.))
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(workspace),
+            )
+            .child(self.status_bar())
+            .when(self.menu.is_some(), |s| s.child(self.rad_menu_popup(cx)))
+            .when(self.file_picker.is_some(), |s| {
+                s.child(self.render_file_picker(window, cx))
+            })
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    #[gpui::test]
+    fn drag_tabs_between_panes_and_split(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::load(None));
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = Debugger::new(cx);
+            view.layout = dock::Layout::default();
+            view.layout_path = None;
+            view
+        });
+        cx.run_until_parked();
+        view.update(cx, |s, cx| {
+            s.layout.activate(Tab::Breakpoints);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let tab = cx.debug_bounds("tab-Breakpoints").unwrap();
+        let header = cx.debug_bounds("header-8").unwrap();
+        assert!(
+            tab.right() <= header.right() + px(1.),
+            "Active tab was clipped"
+        );
+        let layout_path =
+            std::env::temp_dir().join(format!("jf-ui-layout-{}.json", std::process::id()));
+        view.update(cx, |s, _| s.layout_path = Some(layout_path.clone()));
+        let start = cx
+            .debug_bounds("tab-Disassembly")
+            .expect("Disassembly tab missing")
+            .center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            start + point(px(12.), px(0.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let destination = cx
+            .debug_bounds("zone-6-Center")
+            .expect("Docking overlay missing")
+            .center();
+        cx.simulate_mouse_move(destination, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(destination, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        view.update(cx, |s, _| {
+            assert_eq!(s.layout.root.pane_for(Tab::Disassembly), Some(6));
+            assert!(s.layout.validate());
+        });
+        let start = cx.debug_bounds("tab-Disassembly").unwrap().center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            start + point(px(12.), px(0.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let destination = cx
+            .debug_bounds("zone-3-Right")
+            .expect("Split target missing")
+            .center();
+        cx.simulate_mouse_move(destination, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(destination, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        view.update(cx, |s, _| {
+            assert_ne!(s.layout.root.pane_for(Tab::Disassembly), Some(6));
+            assert_eq!(s.layout.root.pane_for(Tab::Source), Some(3));
+            assert!(s.layout.validate());
+            assert_eq!(s.layout, dock::Layout::load(&layout_path).unwrap());
+        });
+        let before = view.update(cx, |s, _| match &s.layout.root {
+            Node::Split { ratio, .. } => *ratio,
+            _ => panic!("Missing root split"),
+        });
+        let divider = cx.debug_bounds("divider-1").unwrap().center();
+        cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            divider - point(px(50.), px(0.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            divider - point(px(50.), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.update(cx, |s, _| {
+            let after = match &s.layout.root {
+                Node::Split { ratio, .. } => *ratio,
+                _ => panic!("Missing root split"),
+            };
+            assert!((before - after).abs() > 0.01);
+            assert_eq!(s.layout, dock::Layout::load(&layout_path).unwrap());
+        });
+        std::fs::remove_file(layout_path).unwrap();
+    }
+}
+
+impl Debugger {
+    fn status_bar(&self) -> impl IntoElement {
+        let error = self.status.contains("error")
+            || self.status.starts_with("Cannot")
+            || self.status.starts_with("Native debugger:");
+        let (icon, role) = if error {
+            ("stop", "red")
+        } else if self.native.paused || self.current_line.is_some() && self.step_started.is_none() {
+            ("pause", "accent")
+        } else if self.session.is_some() || self.native.session.is_some() {
+            ("play", "green")
+        } else {
+            ("code", "muted")
+        };
+        let status = self.status.clone();
+        let theme = self.theme.clone();
+        div()
+            .h(px(25.))
+            .flex_shrink_0()
+            .px_3()
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(self.theme.color("selection"))
+            .child(
+                div()
+                    .id("debugger-status")
+                    .flex()
+                    .items_center()
+                    .child(
+                        self.icon(icon)
+                            .size(px(13.))
+                            .text_color(self.theme.color(role)),
+                    )
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip {
+                            label: status.clone(),
+                            theme: theme.clone(),
+                        })
+                        .into()
+                    }),
+            )
+            .child(div().flex_1())
+            .when_some(self.current_line, |bar, line| {
+                let theme = self.theme.clone();
+                let label = format!("{} · Line {line}", self.source_path);
+                bar.child(
+                    div()
+                        .id("source-location")
+                        .flex()
+                        .items_center()
+                        .child(
+                            self.icon("into")
+                                .size(px(13.))
+                                .text_color(self.theme.color("muted")),
+                        )
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| Tip {
+                                label: label.clone(),
+                                theme: theme.clone(),
+                            })
+                            .into()
+                        }),
+                )
+            })
+    }
+}

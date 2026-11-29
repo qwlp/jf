@@ -1,0 +1,47 @@
+[
+  {
+    "name": "gson",
+    "version": "2.11.0",
+    "artifact": "gson",
+    "files": {
+      "gson-2.11.0.jar": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0.jar",
+        "sha256": "57928d6e5a6edeb2abd3770a8f95ba44dce45f3b23b7a9dc2b309c581552a78b"
+      },
+      "gson-2.11.0-sources.jar": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.11.0/gson-2.11.0-sources.jar",
+        "sha256": "49a853f71bc874ee1898a4ad5009b57d0c536e5a998b3890253ffbf4b7276ad3"
+      }
+    }
+  },
+  {
+    "name": "commons-lang",
+    "version": "3.17.0",
+    "artifact": "commons-lang3",
+    "files": {
+      "commons-lang3-3.17.0.jar": {
+        "url": "https://repo.maven.apache.org/maven2/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.jar",
+        "sha256": "6ee731df5c8e5a2976a1ca023b6bb320ea8d3539fbe64c8a1d5cb765127c33b4"
+      },
+      "commons-lang3-3.17.0-sources.jar": {
+        "url": "https://repo.maven.apache.org/maven2/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0-sources.jar",
+        "sha256": "5fdcac21ad329766054a95367d7583dfcdca737d221d5e01a5f2a198c04c6b18"
+      }
+    }
+  },
+  {
+    "name": "h2",
+    "version": "2.3.232",
+    "artifact": "h2",
+    "files": {
+      "h2-2.3.232.jar": {
+        "url": "https://repo.maven.apache.org/maven2/com/h2database/h2/2.3.232/h2-2.3.232.jar",
+        "sha256": "8dae62d22db8982c3dcb3826edb9c727c5d302063a67eef7d63d82de401f07d3"
+      },
+      "h2-2.3.232-sources.jar": {
+        "url": "https://repo.maven.apache.org/maven2/com/h2database/h2/2.3.232/h2-2.3.232-sources.jar",
+        "sha256": "8de73d362ee52d3b97bf0f61dd99f2003757f27d41bae12b725d30658a504a51"
+      }
+    }
+  }
+]

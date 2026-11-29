@@ -1,0 +1,9 @@
+/target/
+*.class
+
+/.jf/
+
+# Downloaded Java test codebases and generated example outputs.
+/examples/large/
+/examples/.build/
+/examples/__pycache__/

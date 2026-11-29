@@ -1,0 +1,37 @@
+[package]
+name = "jf"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+gpui = "0.2.2"
+unicode-segmentation = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2.191"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+# GPUI layout and text shaping are interactive hot paths, even in development.
+[profile.dev]
+opt-level = 1
+# Avoid cached-object linker failures with this toolchain's incremental builds.
+incremental = false
+
+[profile.dev.package.gpui]
+opt-level = 2
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.dev.package.cosmic-text]
+opt-level = 2
+
+[profile.dev.package.swash]
+opt-level = 2
+
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
