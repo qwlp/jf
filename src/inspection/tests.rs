@@ -5,12 +5,21 @@ use std::time::{Duration, Instant};
 fn command(session: &Session, text: &str) -> String {
     session.send(text);
     let deadline = Instant::now() + Duration::from_secs(20);
+    let execution = ["run", "cont", "next", "step", "step up", "stepi"].contains(&text);
+    let mut stopped = !execution;
     loop {
         let reply = session
             .rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
-        if reply.command == text && reply.text.ends_with("] ") {
+        if reply.command == "@state" {
+            let state: crate::backend::State = serde_json::from_str(&reply.text).unwrap();
+            assert_ne!(state.kind, "error", "JDI error for {text}");
+            if state.kind == "paused" {
+                stopped = true;
+            }
+        }
+        if reply.command == text && stopped {
             return reply.text;
         }
     }

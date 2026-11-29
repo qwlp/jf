@@ -112,6 +112,8 @@ struct Debugger {
     watches: Vec<String>,
     inspection: inspection::State,
     java_thread: String,
+    java_stack: Vec<backend::Frame>,
+    java_threads: Vec<backend::JavaThread>,
     extra_tx: mpsc::Sender<Reply>,
     extra_rx: mpsc::Receiver<Reply>,
 }
@@ -171,7 +173,7 @@ impl Debugger {
             }
         })
         .detach();
-        let mut debugger=Self { native: native::View::default(), text_zoom: 1., tab_scrolls: BTreeMap::new(), tab_headers: BTreeMap::new(), layout, layout_path, dragging_tab: false, focused_dock: 3, split_drag: None, disasm_width: 900., listing: Listing::default(), current_location: None, bytecode_row: None, bytecode_scroll: UniformListScrollHandle::new(), bytecode_motion: None, bytecode_scroll_motion: None, source_root: "examples".into(), disasm_fraction: 0.36, wanted_disasm_class: "Demo".into(), disasm_class: String::new(), disasm_classpath: "examples".into(), disasm_cache: BTreeMap::new(), pending_disasm: BTreeSet::new(), menu: None, right_top_fraction: 0.25, right_bottom_fraction: 0.25, editor_width: 900., focused_pane: "editor", execution_motion: None, scroll_motion: None, line_trail: None, value_changes: BTreeMap::new(), inspector_tab: "Watch".into(), bottom_tab: "Call Stack".into(), sidebar_width: 390., path_open: false, file_picker: None, selected_frame: 1, pause_generation: 0, console_open: true, step_started: None, source_lines: include_str!("../examples/Demo.java").lines().map(|l|l.replace('\t',"    ").into()).collect(), bytecode_lines: vec!["Click Disassemble to inspect JVM bytecode.".into()], editor_scroll: UniformListScrollHandle::new(), hovered_control: None, focus: cx.focus_handle(), theme: cx.global::<Theme>().clone(), theme_checked: std::time::Instant::now(), breakpoints: BTreeSet::new(), confirmed: BTreeSet::new(), source: include_str!("../examples/Demo.java").into(), source_class: "Demo".into(), source_path: "examples/Demo.java".into(), current_line: None, status: "Ready to debug".into(), setup: false, fields: ["examples", "examples", "Demo", "Demo:8", "counter", "help", "examples/Demo.java", "main"].into_iter().map(|s| cx.new(|cx| TextInput::new(s, cx))).collect(), session: None, log: "Welcome to jf. Launch a class compiled with javac -g, or attach to a JDWP address.\n".into(), panels: BTreeMap::new(), tab: "Source".into(), watches: vec![], inspection: inspection::State::default(), java_thread: "main".into(), extra_tx, extra_rx };
+        let mut debugger=Self { native: native::View::default(), text_zoom: 1., tab_scrolls: BTreeMap::new(), tab_headers: BTreeMap::new(), layout, layout_path, dragging_tab: false, focused_dock: 3, split_drag: None, disasm_width: 900., listing: Listing::default(), current_location: None, bytecode_row: None, bytecode_scroll: UniformListScrollHandle::new(), bytecode_motion: None, bytecode_scroll_motion: None, source_root: "examples".into(), disasm_fraction: 0.36, wanted_disasm_class: "Demo".into(), disasm_class: String::new(), disasm_classpath: "examples".into(), disasm_cache: BTreeMap::new(), pending_disasm: BTreeSet::new(), menu: None, right_top_fraction: 0.25, right_bottom_fraction: 0.25, editor_width: 900., focused_pane: "editor", execution_motion: None, scroll_motion: None, line_trail: None, value_changes: BTreeMap::new(), inspector_tab: "Watch".into(), bottom_tab: "Call Stack".into(), sidebar_width: 390., path_open: false, file_picker: None, selected_frame: 1, pause_generation: 0, console_open: true, step_started: None, source_lines: include_str!("../examples/Demo.java").lines().map(|l|l.replace('\t',"    ").into()).collect(), bytecode_lines: vec!["Click Disassemble to inspect JVM bytecode.".into()], editor_scroll: UniformListScrollHandle::new(), hovered_control: None, focus: cx.focus_handle(), theme: cx.global::<Theme>().clone(), theme_checked: std::time::Instant::now(), breakpoints: BTreeSet::new(), confirmed: BTreeSet::new(), source: include_str!("../examples/Demo.java").into(), source_class: "Demo".into(), source_path: "examples/Demo.java".into(), current_line: None, status: "Ready to debug".into(), setup: false, fields: ["examples", "examples", "Demo", "Demo:8", "counter", "help", "examples/Demo.java", "main"].into_iter().map(|s| cx.new(|cx| TextInput::new(s, cx))).collect(), session: None, log: "Welcome to jf. Launch a class compiled with javac -g, or attach to a JDWP address.\n".into(), panels: BTreeMap::new(), tab: "Source".into(), watches: vec![], inspection: inspection::State::default(), java_thread: "main".into(), java_stack: vec![], java_threads: vec![], extra_tx, extra_rx };
         if let Some(e) = layout_warning {
             debugger
                 .log
@@ -200,13 +202,8 @@ impl Debugger {
             s.inspect(cmd);
         }
     }
-    fn refresh_stop(&mut self) {
-        for cmd in ["locals", "wherei"] {
-            self.inspect(cmd);
-        }
-    }
     fn refresh(&mut self) {
-        self.refresh_stop();
+        self.inspect("wherei");
         self.inspect("threads");
         self.inspect("stop");
     }
@@ -225,7 +222,26 @@ impl Debugger {
             if r.command == "@inspect" {
                 match serde_json::from_str::<inspection::Response>(&r.text) {
                     Ok(response) => {
+                        let snapshot =
+                            response.kind == "snapshot" && response.epoch == self.inspection.epoch;
                         let requests = self.inspection.apply(response);
+                        if snapshot {
+                            self.panels.insert(
+                                "locals".into(),
+                                self.inspection
+                                    .locals
+                                    .iter()
+                                    .map(|node| format!("{} = {}", node.name, node.summary))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                            for id in &self.inspection.changed {
+                                if let Some(name) = id.strip_prefix("local:") {
+                                    self.value_changes
+                                        .insert(name.into(), std::time::Instant::now());
+                                }
+                            }
+                        }
                         for id in requests {
                             self.request_value_children(&id, 0);
                         }
@@ -236,84 +252,16 @@ impl Debugger {
                 }
                 continue;
             }
-            if r.command != "stream" {
-                if let Some((name, suffix)) = r.text.trim_end().rsplit_once('[') {
-                    if suffix.ends_with(']') && suffix[..suffix.len() - 1].parse::<usize>().is_ok()
-                    {
-                        self.java_thread = name.rsplit('\n').next().unwrap_or(name).trim().into();
-                        if frame_command(&r.command) {
-                            self.selected_frame = suffix[..suffix.len() - 1].parse().unwrap();
-                            self.refresh_stop();
-                        }
-                    }
+            if r.command == "@state" {
+                match serde_json::from_str::<backend::State>(&r.text) {
+                    Ok(state) => self.apply_java_state(state),
+                    Err(error) => self.log.push_str(&format!("Invalid JDI state: {error}\n")),
                 }
+                continue;
             }
             if r.command == "stream" {
                 self.log.push_str(&r.text);
                 continue;
-            }
-            if r.text.contains("Breakpoint hit:") || r.text.contains("Step completed:") {
-                if let Some(location) = Location::parse(&r.text) {
-                    self.apply_location(location);
-                }
-                self.pause_generation += 1;
-                self.selected_frame = 1;
-                self.status = match self.step_started.take() {
-                    Some(t) => format!("Paused · {} ms", t.elapsed().as_millis()),
-                    None => "Paused".into(),
-                };
-            }
-            if self.step_started.is_some()
-                && ["cont", "next", "step", "step up", "stepi"].contains(&r.command.as_str())
-                && (r.text.ends_with("] ")
-                    || r.text.contains("not suspended")
-                    || r.text.contains("Nothing suspended")
-                    || r.text.contains("not running"))
-            {
-                self.step_started = None;
-                self.status = if r.text.ends_with("] ") {
-                    "Paused"
-                } else {
-                    "Cannot step · see Console"
-                }
-                .into();
-            }
-            if r.command == "startup" {
-                self.status = if self.current_line.is_some() {
-                    "Paused"
-                } else {
-                    "Connected"
-                }
-                .into();
-            }
-            if r.command.starts_with("stop at ")
-                && (r.text.contains("Set breakpoint") || r.text.contains("Deferring breakpoint"))
-            {
-                self.confirmed
-                    .insert(r.command.trim_start_matches("stop at ").to_owned());
-            }
-            if r.command == "stop" {
-                self.confirmed = self
-                    .breakpoints
-                    .iter()
-                    .filter(|bp| r.text.contains(bp.as_str()))
-                    .cloned()
-                    .collect();
-            }
-            if r.text.contains("Unable to")
-                || r.text.contains("not found")
-                || r.text.contains("No code at")
-            {
-                self.status = "Debugger reported an error · see Console".into();
-            }
-            if r.text.contains("The application exited") {
-                self.inspection.invalidate();
-                self.session = None;
-                self.status = "Application finished".into();
-                self.current_line = None;
-                self.current_location = None;
-                self.bytecode_row = None;
-                self.step_started = None;
             }
             if let Some(tag) = r.command.strip_prefix("javap:") {
                 let Some((class, classpath)) = tag.split_once('\0') else {
@@ -336,40 +284,10 @@ impl Debugger {
                 }
                 continue;
             }
-            if r.command == "wherei" {
-                self.panels.insert("where".into(), r.text.clone());
-                if self.step_started.is_none() {
-                    if let Some(location) = Location::from_stack(&r.text, self.selected_frame) {
-                        self.apply_location(location);
-                    }
-                    self.request_value_snapshot();
-                }
-            }
-            if r.command == "locals" {
-                let previous = ui::parse_locals(&self.text("locals"))
-                    .into_iter()
-                    .collect::<BTreeMap<_, _>>();
-                for (key, value) in ui::parse_locals(&r.text) {
-                    if previous.get(&key).is_some_and(|old| old != &value) {
-                        self.value_changes.insert(key, std::time::Instant::now());
-                    }
-                }
-            } else if let Some(watch) = r.command.strip_prefix("dump ") {
-                if self
-                    .panels
-                    .get(&r.command)
-                    .is_some_and(|old| old != &r.text)
-                {
-                    self.value_changes
-                        .insert(format!("watch:{watch}"), std::time::Instant::now());
-                }
+            if !r.text.is_empty() {
+                self.log.push_str(&format!("{}\n", r.text));
             }
             self.panels.insert(r.command.clone(), r.text.clone());
-            if ["run", "cont", "next", "step", "step up", "stepi"].contains(&r.command.as_str())
-                && r.text.ends_with("] ")
-            {
-                self.refresh_stop();
-            }
             if r.command == "exit" {
                 self.session = None;
                 self.step_started = None;
@@ -387,9 +305,66 @@ impl Debugger {
         }
         changed
     }
+    fn apply_java_state(&mut self, state: backend::State) {
+        self.confirmed = state.breakpoints.into_iter().collect();
+        if let Some(stack) = state.stack {
+            self.java_stack = stack;
+        }
+        if let Some(threads) = state.threads {
+            self.java_threads = threads;
+        }
+        match state.kind.as_str() {
+            "paused" | "frame" => {
+                self.java_thread = state.thread;
+                self.selected_frame = state.frame;
+                if let Some(location) = state.location {
+                    self.apply_location(location);
+                }
+                if state.kind == "paused" {
+                    self.pause_generation += 1;
+                    self.status = match self.step_started.take() {
+                        Some(t) => format!("Paused · {} ms", t.elapsed().as_millis()),
+                        None => "Paused".into(),
+                    };
+                    self.inspect("threads");
+                }
+                self.request_value_snapshot();
+            }
+            "ready" => {
+                self.status = "Connected".into();
+                if let Some(location) = state.location {
+                    self.java_thread = state.thread;
+                    self.selected_frame = state.frame;
+                    self.apply_location(location);
+                    self.status = "Paused".into();
+                    self.request_value_snapshot();
+                }
+            }
+            "running" => {
+                self.inspection.invalidate();
+                self.status = "Running".into();
+            }
+            "error" => {
+                self.step_started = None;
+                self.status = "Debugger reported an error · see Console".into();
+            }
+            "exited" => {
+                self.inspection.invalidate();
+                self.session = None;
+                self.status = "Application finished".into();
+                self.current_line = None;
+                self.current_location = None;
+                self.bytecode_row = None;
+                self.step_started = None;
+            }
+            _ => {}
+        }
+    }
     fn launch(&mut self, attach: bool, cx: &App) {
         self.inspection = inspection::State::default();
         self.java_thread = "main".into();
+        self.java_stack.clear();
+        self.java_threads.clear();
         self.native = native::View::default();
         self.layout.activate(dock::Tab::Source);
         if self.layout.root.pane_for(dock::Tab::Source)

@@ -15,7 +15,7 @@ pub struct Jdk {
 impl Jdk {
     fn from_home(home: &Path) -> Option<Self> {
         let home = fs::canonicalize(home).ok()?;
-        if !["java", "javac", "javap", "jdb", "jar"]
+        if !["java", "javac", "javap", "jar"]
             .iter()
             .all(|tool| home.join("bin").join(tool).is_file())
         {
@@ -48,7 +48,7 @@ impl Jdk {
 fn candidates() -> Vec<Jdk> {
     let mut homes = Vec::new();
     // Canonicalize each tool: /usr/bin and version-manager paths can point at different JDKs.
-    for tool in ["java", "javac", "javap", "jdb"] {
+    for tool in ["java", "javac", "javap"] {
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
             if let Ok(binary) = fs::canonicalize(dir.join(tool)) {
                 if let Some(home) = binary.parent().and_then(Path::parent) {
@@ -118,7 +118,7 @@ fn choose(
         )
     } else {
         format!(
-            "Java {required}+ is required; {found}. Install a complete JDK with java, javac, javap, jdb, and jar."
+            "Java {required}+ is required; {found}. Install a complete JDK with java, javac, javap, and jar."
         )
     })
 }
@@ -147,7 +147,6 @@ mod tests {
         let selected = choose(vec![jdk(25), jdk(27)], "Demo", Some(71), 0).unwrap();
         assert_eq!(selected.version, 27);
         assert_eq!(selected.tool("javap"), PathBuf::from("/jdk-27/bin/javap"));
-        assert_eq!(selected.tool("jdb"), PathBuf::from("/jdk-27/bin/jdb"));
         assert_eq!(selected.tool("java"), PathBuf::from("/jdk-27/bin/java"));
         assert_eq!(
             choose(vec![jdk(25), jdk(27)], "Older", Some(69), 0)
@@ -172,6 +171,17 @@ mod tests {
                 .unwrap_err()
                 .contains("Java 24+")
         );
+    }
+    #[test]
+    fn jdk_discovery_does_not_require_jdb() {
+        let path = std::env::temp_dir().join(format!("jf-jdk-no-jdb-{}", std::process::id()));
+        fs::create_dir_all(path.join("bin")).unwrap();
+        fs::write(path.join("release"), "JAVA_VERSION=\"27\"\n").unwrap();
+        for tool in ["java", "javac", "javap", "jar"] {
+            fs::write(path.join("bin").join(tool), "").unwrap();
+        }
+        assert_eq!(Jdk::from_home(&path).unwrap().version, 27);
+        fs::remove_dir_all(path).unwrap();
     }
     #[test]
     fn reads_target_header_without_running_a_java_tool() {

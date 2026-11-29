@@ -1,17 +1,13 @@
 import com.sun.jdi.*;
 import java.io.*;
-import java.lang.instrument.Instrumentation;
-import java.net.*;
-import java.nio.channels.*;
-import java.nio.file.*;
 import java.util.*;
 
-/** Runs inside jdb and uses its existing public JDI connection. Never invokes target methods. */
+/** Structured, read-only inspection on the debugger-owned JDI connection. */
 public final class JfInspector {
     private final Map<String, Handle> handles = new HashMap<>();
     private long epoch;
-    private StackFrame frame;
-    private VirtualMachine vm;
+    StackFrame frame;
+    volatile VirtualMachine vm;
     private static final int PAGE = 32;
     private static final int MAX_NODES = 8192;
 
@@ -25,19 +21,7 @@ public final class JfInspector {
     private record Shape(String kind, int count, ObjectReference object, ArrayReference array,
                          int head, List<Value> inline) {}
 
-    public static void premain(String path, Instrumentation ignored) throws Exception {
-        ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
-        server.bind(UnixDomainSocketAddress.of(path));
-        Thread worker = new Thread(() -> {
-            try (server; SocketChannel socket = server.accept()) {
-                new JfInspector().serve(Channels.newInputStream(socket), Channels.newOutputStream(socket));
-            } catch (IOException ignoredError) { /* Closing jdb closes its inspector too. */ }
-        }, "jf-object-inspector");
-        worker.setDaemon(true);
-        worker.start();
-    }
-
-    private void serve(InputStream input, OutputStream output) throws IOException {
+    void serve(InputStream input, OutputStream output) throws IOException {
         DataInputStream in = new DataInputStream(new BufferedInputStream(input));
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(output));
         while (true) {
@@ -53,55 +37,55 @@ public final class JfInspector {
             List<String> watches = new ArrayList<>();
             for (int i = 0; i < count; i++) watches.add(readString(in));
             Map<String, Object> reply = obj("epoch", requestEpoch, "id", id, "start", start);
-            try {
-                if (action == 1) {
-                    epoch = requestEpoch;
-                    handles.clear();
-                    List<VirtualMachine> machines = Bootstrap.virtualMachineManager().connectedVirtualMachines();
-                    if (machines.isEmpty()) throw new IllegalStateException("No connected Java target");
-                    vm = machines.get(0);
-                    List<ThreadReference> threads = vm.allThreads().stream()
-                        .filter(t -> t.name().equals(thread) && t.isSuspended()).toList();
-                    if (threads.size() != 1) throw new IllegalStateException(
-                        threads.isEmpty() ? "No suspended frame for " + thread : "Thread name is ambiguous: " + thread);
-                    frame = threads.get(0).frame(depth);
-                    List<Object> locals = new ArrayList<>();
-                    ObjectReference self = frame.thisObject();
-                    if (self != null) locals.add(node("local:this", "this", self, self.referenceType().name(), Set.of(), 0, "This object"));
-                    try {
-                        List<LocalVariable> variables = frame.visibleVariables();
-                        Map<LocalVariable, Value> values = frame.getValues(variables);
-                        for (LocalVariable variable : variables) locals.add(node("local:" + variable.name(), variable.name(),
-                            values.get(variable), declared(variable.typeName(), variable.genericSignature()), Set.of(), 0,
-                            (variable.isArgument() ? "Argument" : "Local variable") + generic(variable.genericSignature())));
-                    } catch (AbsentInformationException absent) {
-                        reply.put("locals_error", "Compile with javac -g to inspect local variables");
+            synchronized (this) {
+                try {
+                    if (action == 1) {
+                        epoch = requestEpoch;
+                        handles.clear();
+                        if (vm == null) throw new IllegalStateException("No connected Java target");
+                        List<ThreadReference> threads = vm.allThreads().stream()
+                            .filter(t -> (Long.toString(t.uniqueID()).equals(thread) || t.name().equals(thread)) && t.isSuspended()).toList();
+                        if (threads.size() != 1) throw new IllegalStateException(
+                            threads.isEmpty() ? "No suspended frame for " + thread : "Thread name is ambiguous: " + thread);
+                        frame = threads.get(0).frame(depth);
+                        List<Object> locals = new ArrayList<>();
+                        ObjectReference self = frame.thisObject();
+                        if (self != null) locals.add(node("local:this", "this", self, self.referenceType().name(), Set.of(), 0, "This object"));
+                        try {
+                            List<LocalVariable> variables = frame.visibleVariables();
+                            Map<LocalVariable, Value> values = frame.getValues(variables);
+                            for (LocalVariable variable : variables) locals.add(node("local:" + variable.name(), variable.name(),
+                                values.get(variable), declared(variable.typeName(), variable.genericSignature()), Set.of(), 0,
+                                (variable.isArgument() ? "Argument" : "Local variable") + generic(variable.genericSignature())));
+                        } catch (AbsentInformationException absent) {
+                            reply.put("locals_error", "Compile with javac -g to inspect local variables");
+                        }
+                        ReferenceType type = frame.location().declaringType();
+                        long staticCount = type.allFields().stream().filter(Field::isStatic).count();
+                        if (staticCount > 0) {
+                            String key = "local:@static";
+                            handles.put(key, new Handle(null, type.name(), Set.of(), 0, false, null, null, type, false));
+                            locals.add(synthetic(key, "Static fields", type.name(), staticCount + " fields", "fields", true));
+                        }
+                        List<Object> watchNodes = new ArrayList<>();
+                        for (String expression : watches) {
+                            String key = "watch:" + expression;
+                            try { watchNodes.add(node(key, expression, evaluate(expression), "", Set.of(), 0, "Watch expression")); }
+                            catch (Exception error) { watchNodes.add(errorNode(key, expression, message(error))); }
+                        }
+                        reply.put("kind", "snapshot");
+                        reply.put("locals", locals);
+                        reply.put("watches", watchNodes);
+                    } else {
+                        reply.put("kind", "children");
+                        if (requestEpoch != epoch) throw new IllegalStateException("Stale inspection request");
+                        if (start < 0) throw new IllegalArgumentException("Invalid inspection offset");
+                        children(id, start, reply);
                     }
-                    ReferenceType type = frame.location().declaringType();
-                    long staticCount = type.allFields().stream().filter(Field::isStatic).count();
-                    if (staticCount > 0) {
-                        String key = "local:@static";
-                        handles.put(key, new Handle(null, type.name(), Set.of(), 0, false, null, null, type, false));
-                        locals.add(synthetic(key, "Static fields", type.name(), staticCount + " fields", "fields", true));
-                    }
-                    List<Object> watchNodes = new ArrayList<>();
-                    for (String expression : watches) {
-                        String key = "watch:" + expression;
-                        try { watchNodes.add(node(key, expression, evaluate(expression), "", Set.of(), 0, "Watch expression")); }
-                        catch (Exception error) { watchNodes.add(errorNode(key, expression, message(error))); }
-                    }
-                    reply.put("kind", "snapshot");
-                    reply.put("locals", locals);
-                    reply.put("watches", watchNodes);
-                } else {
-                    reply.put("kind", "children");
-                    if (requestEpoch != epoch) throw new IllegalStateException("Stale inspection request");
-                    if (start < 0) throw new IllegalArgumentException("Invalid inspection offset");
-                    children(id, start, reply);
+                } catch (Exception error) {
+                    reply.put("kind", action == 1 ? "snapshot" : "children");
+                    reply.put("error", message(error));
                 }
-            } catch (Exception error) {
-                reply.put("kind", action == 1 ? "snapshot" : "children");
-                reply.put("error", message(error));
             }
             byte[] bytes = json(reply).getBytes(java.nio.charset.StandardCharsets.UTF_8);
             out.writeInt(bytes.length); out.write(bytes); out.flush();
@@ -156,7 +140,7 @@ public final class JfInspector {
         if (bytes.length != size) throw new EOFException();
         return new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
     }
-    private static Map<String, Object> obj(Object... pairs) {
+    static Map<String, Object> obj(Object... pairs) {
         Map<String, Object> result = new LinkedHashMap<>();
         for (int i = 0; i < pairs.length; i += 2) result.put((String)pairs[i], pairs[i + 1]);
         return result;
@@ -433,12 +417,12 @@ public final class JfInspector {
     }
 
     /** Read-only watch paths: locals, this, instance/static fields and literal array indexes. */
-    private Value evaluate(String expression) throws Exception {
+    Value evaluate(String expression) throws Exception {
         String text = expression.trim();
         String identifier = "[\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*";
         String indexes = "(?:\\s*\\[\\s*[0-9]+\\s*\\])*";
         if (!text.matches(identifier + indexes + "(?:\\s*\\.\\s*" + identifier + indexes + ")*"))
-            throw new IllegalArgumentException("Use a local, field path, or array index; use the console for method calls");
+            throw new IllegalArgumentException("Use a local, field path, or array index; method calls are unsupported");
         String[] parts = text.split("\\.");
         String root = parts[0].split("\\[")[0].trim();
         Value current;
@@ -506,7 +490,7 @@ public final class JfInspector {
         }
         return out.append('"').toString();
     }
-    private static String json(Object value) {
+    static String json(Object value) {
         if (value == null) return "null";
         if (value instanceof String string) return quote(string);
         if (value instanceof Number || value instanceof Boolean) return value.toString();

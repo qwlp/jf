@@ -22,7 +22,7 @@ pub struct Request {
 }
 pub struct Agent {
     directory: PathBuf,
-    pub jar: PathBuf,
+    pub classes: PathBuf,
     socket: PathBuf,
 }
 impl Agent {
@@ -37,58 +37,34 @@ impl Agent {
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
         let agent = Self {
-            jar: directory.join("inspector.jar"),
+            classes: directory.join("classes"),
             socket: directory.join("ipc"),
             directory,
         };
-        let source = agent.directory.join("JfInspector.java");
-        fs::write(&source, include_str!("../../inspector/JfInspector.java"))
+        let inspector = agent.directory.join("JfInspector.java");
+        let debugger = agent.directory.join("JfDebugger.java");
+        fs::write(&inspector, include_str!("../../inspector/JfInspector.java"))
             .map_err(|e| e.to_string())?;
-        let classes = agent.directory.join("classes");
+        fs::write(&debugger, include_str!("../../inspector/JfDebugger.java"))
+            .map_err(|e| e.to_string())?;
         let result = jdk
             .command("javac")
             .args(["--release", "17", "--add-modules", "jdk.jdi", "-d"])
-            .arg(&classes)
-            .arg(source)
+            .arg(&agent.classes)
+            .arg(inspector)
+            .arg(debugger)
             .output()
             .map_err(|e| e.to_string())?;
         if !result.status.success() {
             return Err(format!(
-                "Cannot compile Java inspector: {}",
-                String::from_utf8_lossy(&result.stderr)
-            ));
-        }
-        let manifest = agent.directory.join("MANIFEST.MF");
-        fs::write(
-            &manifest,
-            "Manifest-Version: 1.0\nPremain-Class: JfInspector\n\n",
-        )
-        .map_err(|e| e.to_string())?;
-        let result = jdk
-            .command("jar")
-            .args(["--create", "--file"])
-            .arg(&agent.jar)
-            .arg("--manifest")
-            .arg(manifest)
-            .arg("-C")
-            .arg(classes)
-            .arg(".")
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !result.status.success() {
-            return Err(format!(
-                "Cannot package Java inspector: {}",
+                "Cannot compile JDI backend: {}",
                 String::from_utf8_lossy(&result.stderr)
             ));
         }
         Ok(agent)
     }
-    pub fn argument(&self) -> String {
-        format!(
-            "-J-javaagent:{}={}",
-            self.jar.display(),
-            self.socket.display()
-        )
+    pub fn socket(&self) -> &std::path::Path {
+        &self.socket
     }
     pub fn connect(&self, replies: mpsc::Sender<Reply>) -> mpsc::Sender<Request> {
         let (tx, rx) = mpsc::channel::<Request>();

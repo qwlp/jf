@@ -341,7 +341,8 @@ fn bindings_until(session: &Session, predicate: impl Fn(&[control::Breakpoint]) 
 fn direct_backend_breakpoints_navigation_and_method_selection() {
     let workspace = Workspace::new().unwrap();
     let source = workspace.0.join("FeatureProbe.java");
-    fs::write(&source, "public class FeatureProbe {\n static volatile int sink;\n public static void main(String[] args) {\n  int sum = 0;\n  for (int i = 0; i < 20; i++) {\n   sum += helper(i);\n   sink = sum;\n  }\n  System.out.println(sum);\n }\n static int helper(int value) {\n  sink = value;\n  return value * 7 + 3;\n }\n}\n").unwrap();
+    // Leave a bounded pause window so Continue/Pause cannot race normal target exit.
+    fs::write(&source, "public class FeatureProbe {\n static volatile int sink;\n public static void main(String[] args) throws Exception {\n  int sum = 0;\n  for (int i = 0; i < 20; i++) {\n   sum += helper(i);\n   sink = sum;\n  }\n  System.out.println(sum);\n  Thread.sleep(250);\n }\n static int helper(int value) {\n  sink = value;\n  return value * 7 + 3;\n }\n}\n").unwrap();
     assert!(
         Command::new(java_binary().unwrap().with_file_name("javac"))
             .arg("-g")

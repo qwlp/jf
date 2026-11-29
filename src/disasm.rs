@@ -1,47 +1,10 @@
 use super::*;
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub struct Location {
     pub class: String,
     pub method: String,
     pub line: usize,
     pub bci: Option<u32>,
-}
-impl Location {
-    pub fn from_stack(text: &str, frame: usize) -> Option<Self> {
-        text.lines().find_map(|line| {
-            let rest = line.trim().strip_prefix(&format!("[{frame}] "))?;
-            let (function, position) = rest.split_once(" (")?;
-            let (class, method) = function.rsplit_once('.')?;
-            let (source, pc) = position.split_once("), pc = ")?;
-            let line = source.rsplit_once(':')?.1.parse().ok()?;
-            let bci = pc.trim().parse().ok();
-            Some(Self {
-                class: class.into(),
-                method: method.into(),
-                line,
-                bci,
-            })
-        })
-    }
-    pub fn parse(text: &str) -> Option<Self> {
-        text.lines().find_map(|line| {
-            let (_, rest) = line.split_once("\", ")?;
-            let (function, position) = rest.split_once(", line=")?;
-            let (class, method) = function.trim_end_matches("()").rsplit_once('.')?;
-            let line = position.split_whitespace().next()?.parse().ok()?;
-            let bci = position
-                .split("bci=")
-                .nth(1)
-                .and_then(|v| v.split_whitespace().next())
-                .and_then(|v| v.parse().ok());
-            Some(Self {
-                class: class.into(),
-                method: method.into(),
-                line,
-                bci,
-            })
-        })
-    }
 }
 #[derive(Default, Clone)]
 pub struct Listing {
@@ -421,8 +384,8 @@ mod tests {
     use super::*;
     #[::core::prelude::v1::test]
     fn stack_pc_and_instruction_comments() {
-        let loc =
-            Location::from_stack("  [1] Demo.main (Demo.java:4), pc = 28\nmain[1] ", 1).unwrap();
+        let loc: Location =
+            serde_json::from_str(r#"{"class":"Demo","method":"main","line":4,"bci":28}"#).unwrap();
         assert_eq!(loc.method, "main");
         assert_eq!(loc.bci, Some(28));
         let listing = Listing::parse(
@@ -457,9 +420,12 @@ mod tests {
             "Demo",
             "public static void main(java.lang.String[]);\n 9: iload_1\n 16: getstatic #1\n 28: iinc 2, 1\n LineNumberTable:\n line 5: 9\n line 6: 16\n line 4: 28\n static int square(int);\n 0: iload_0\n 1: imul\n LineNumberTable:\n line 11: 0\n",
         );
-        let mut l =
-            Location::parse("Step completed: \"thread=main\", Demo.main(), line=5 bci=9\nmain[1] ")
-                .unwrap();
+        let mut l = Location {
+            class: "Demo".into(),
+            method: "main".into(),
+            line: 5,
+            bci: Some(9),
+        };
         assert_eq!(
             listing.rows[listing.active_row(&l).unwrap()].offset,
             Some(9)

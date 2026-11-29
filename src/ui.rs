@@ -121,37 +121,7 @@ impl Debugger {
             self.send(&format!("down {}", self.selected_frame - index));
         }
         self.selected_frame = index;
-        self.refresh_stop();
     }
-}
-
-pub(super) fn parse_locals(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let (k, v) = line.split_once(" = ")?;
-            Some((k.trim().to_owned(), v.trim().to_owned()))
-        })
-        .collect()
-}
-pub(super) fn parse_stack(text: &str) -> Vec<(usize, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix('[')?;
-            let (index, description) = rest.split_once(']')?;
-            Some((index.parse().ok()?, description.trim().to_owned()))
-        })
-        .collect()
-}
-pub(super) fn parse_threads(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let rest = line.trim().split_once(')')?.1.trim();
-            let end = rest.find(char::is_whitespace)?;
-            let id = &rest[..end];
-            id.parse::<u64>().ok()?;
-            Some((id.to_owned(), rest[end..].trim().to_owned()))
-        })
-        .collect()
 }
 
 impl Debugger {
@@ -313,27 +283,5 @@ impl Debugger {
         .min_h_0()
         .font_family(self.theme.font.clone())
         .text_size(px(14. * self.text_zoom))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[::core::prelude::v1::test]
-    fn parse_inspection_output() {
-        assert_eq!(
-            parse_locals(
-                "Method arguments:\nargs = instance of java.lang.String[0] (id=452)\nLocal variables:\ncount = 7\nmain[1] "
-            )[1],
-            ("count".into(), "7".into())
-        );
-        assert_eq!(
-            parse_stack("  [1] Demo.main (Demo.java:6)\nmain[1] "),
-            vec![(1, "Demo.main (Demo.java:6)".into())]
-        );
-        assert_eq!(
-            parse_threads("  (java.lang.Thread)1 main running (at breakpoint)"),
-            vec![("1".into(), "main running (at breakpoint)".into())]
-        );
     }
 }

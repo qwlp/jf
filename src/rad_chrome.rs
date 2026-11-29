@@ -37,7 +37,7 @@ fn menu_commands(name: &str) -> Vec<(&'static str, &'static str, &'static str)> 
             ("Step Instruction", "stepi", "Ctrl F11"),
             ("Step Out", "step up", "Shift F11"),
         ],
-        _ => vec![("jdb command help", "jdb-help", "")],
+        _ => vec![("Debugger command help", "debugger-help", "")],
     }
 }
 impl Debugger {
@@ -183,7 +183,7 @@ impl Debugger {
                                     s.layout.activate(tab);
                                     s.persist_layout();
                                 }
-                            } else if action == "jdb-help" {
+                            } else if action == "debugger-help" {
                                 s.inspector_tab = "Output".into();
                                 s.layout.activate(dock::Tab::Output);
                                 s.persist_layout();

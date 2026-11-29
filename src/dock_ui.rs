@@ -413,43 +413,47 @@ impl Debugger {
                     .flex_1()
                     .min_h_0()
                     .overflow_scroll()
-                    .children(ui::parse_stack(&self.text("where")).into_iter().map(
-                        |(index, description)| {
-                            div()
-                                .id(("frame", index))
-                                .h(px(27.))
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .bg(self.theme.color(if index == self.selected_frame {
-                                    "lighter_background"
-                                } else {
-                                    "background"
-                                }))
-                                .hover(|s| s.bg(self.theme.color("selection")))
-                                .child(
-                                    div()
-                                        .w(px(64.))
-                                        .flex_shrink_0()
-                                        .px_3()
-                                        .text_color(self.theme.color("accent"))
-                                        .child(format!(
-                                            "{} {index}",
-                                            if index == self.selected_frame {
-                                                "›"
-                                            } else {
-                                                " "
-                                            }
-                                        )),
-                                )
-                                .child(div().px_3().child(description))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.select_frame(index);
-                                    cx.notify();
-                                }))
-                        },
-                    )),
+                    .children(
+                        self.java_stack
+                            .iter()
+                            .cloned()
+                            .map(|frame| (frame.index, frame.description))
+                            .map(|(index, description)| {
+                                div()
+                                    .id(("frame", index))
+                                    .h(px(27.))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .bg(self.theme.color(if index == self.selected_frame {
+                                        "lighter_background"
+                                    } else {
+                                        "background"
+                                    }))
+                                    .hover(|s| s.bg(self.theme.color("selection")))
+                                    .child(
+                                        div()
+                                            .w(px(64.))
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .text_color(self.theme.color("accent"))
+                                            .child(format!(
+                                                "{} {index}",
+                                                if index == self.selected_frame {
+                                                    "›"
+                                                } else {
+                                                    " "
+                                                }
+                                            )),
+                                    )
+                                    .child(div().px_3().child(description))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.select_frame(index);
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -467,8 +471,10 @@ impl Debugger {
                     .min_h_0()
                     .overflow_scroll()
                     .children(
-                        ui::parse_threads(&self.text("threads"))
-                            .into_iter()
+                        self.java_threads
+                            .iter()
+                            .cloned()
+                            .map(|thread| (thread.id, thread.name))
                             .enumerate()
                             .map(|(i, (id, name))| {
                                 let thread = id.clone();
@@ -485,7 +491,6 @@ impl Debugger {
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.send(&format!("thread {thread}"));
                                         s.selected_frame = 1;
-                                        s.refresh_stop();
                                         cx.notify();
                                     }))
                             }),
