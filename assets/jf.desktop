@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=jf
+GenericName=Java Debugger
+Comment=Rust/GPUI Java debugger with JDI backend, bytecode disassembly, and native JIT inspection
+Exec=jf
+TryExec=jf
+Terminal=false
+Categories=Development;Debugger;Java;
+StartupWMClass=jf
