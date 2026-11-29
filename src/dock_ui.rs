@@ -67,13 +67,20 @@ impl Debugger {
             Tab::Breakpoints => "bug",
             _ => "eye",
         };
+        let focused_active = active && self.focused_dock == pane;
+        let bp_count = if tab == Tab::Breakpoints {
+            self.breakpoints.len()
+        } else {
+            0
+        };
+        let show_unread = tab == Tab::Output && self.output_unread && !active;
         let entity = cx.entity();
         let theme = self.theme.clone();
         let preview = title.clone();
         div()
             .debug_selector(|| format!("tab-{tab:?}"))
             .id(SharedString::from(format!("dock-tab-{pane}-{tab:?}")))
-            .h(px(31.))
+            .h(px(30.))
             .mt(px(4.))
             .mx(px(1.))
             .px_2()
@@ -82,33 +89,64 @@ impl Debugger {
             .flex()
             .items_center()
             .gap(px(5.))
-            .rounded_t(px(5.))
+            .rounded_t(px(4.))
             .border_t_1()
             .border_l_1()
             .border_r_1()
-            .border_color(self.theme.color(if active && self.focused_dock == pane {
-                "accent"
-            } else {
+            .border_color(self.theme.color(if focused_active {
                 "selection"
+            } else if active {
+                "border"
+            } else {
+                "subtle_border"
             }))
             .bg(self.theme.color(if active {
                 "background"
             } else {
                 "dark_background"
             }))
+            .text_xs()
             .text_color(
                 self.theme
                     .color(if active { "foreground" } else { "muted" }),
             )
             .cursor_grab()
             .hover(|s| s.bg(self.theme.color("lighter_background")))
-            .child(self.icon(icon_name).size(px(13.)))
+            .child(self.icon(icon_name).size(px(13.)).text_color(
+                self.theme.color(if focused_active {
+                    "accent"
+                } else if active {
+                    "foreground"
+                } else {
+                    "muted"
+                }),
+            ))
             .child(div().min_w_0().truncate().child(title))
+            .when(bp_count > 0, |s| {
+                s.child(
+                    div()
+                        .px(px(4.))
+                        .rounded_full()
+                        .bg(self.theme.color("selection"))
+                        .text_color(self.theme.color("foreground"))
+                        .child(bp_count.to_string()),
+                )
+            })
+            .when(show_unread, |s| {
+                s.child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(self.theme.color("red")),
+                )
+            })
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.layout.activate(tab);
                 s.focused_dock = pane;
                 if tab == Tab::Threads {
                     s.inspect("threads");
+                } else if tab == Tab::Output {
+                    s.output_unread = false;
                 }
                 s.persist_layout();
                 cx.notify();
@@ -297,8 +335,13 @@ impl Debugger {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
+                            .rounded_b(px(4.))
                             .border_1()
-                            .border_color(self.theme.color("selection"))
+                            .border_color(self.theme.color(if self.focused_dock == pane {
+                                "border"
+                            } else {
+                                "subtle_border"
+                            }))
                             .bg(self.theme.color("background"))
                             .child(content)
                             .when(dragging, |s| {
@@ -342,18 +385,261 @@ impl Debugger {
             }
         }
     }
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.goto_open = false;
+        self.layout.activate(dock::Tab::Source);
+        window.focus(&self.search_input.focus_handle(cx));
+        self.update_search_matches(cx);
+        cx.notify();
+    }
+    pub(super) fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_open = true;
+        self.search_open = false;
+        self.layout.activate(dock::Tab::Source);
+        self.goto_input
+            .update(cx, |input, cx| input.set_content("", cx));
+        window.focus(&self.goto_input.focus_handle(cx));
+        cx.notify();
+    }
+    fn source_file_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_back = self.nav_index > 0;
+        let can_forward = self.nav_index + 1 < self.nav_history.len();
+        let can_close = self.open_files.len() > 1;
+        let paused_outer = self
+            .current_location
+            .as_ref()
+            .and_then(|l| l.class.split('$').next())
+            .map(str::to_owned);
+        let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for buf in &self.open_files {
+            let name = std::path::Path::new(&buf.path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            *name_counts.entry(name).or_insert(0) += 1;
+        }
+        let tabs: Vec<_> = self
+            .open_files
+            .iter()
+            .enumerate()
+            .map(|(i, buf)| {
+                let p = std::path::Path::new(&buf.path);
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let label = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+                    let parent = p
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if parent.is_empty() {
+                        name
+                    } else {
+                        format!("{parent}/{name}")
+                    }
+                } else {
+                    name
+                };
+                let is_active = i == self.active_file;
+                let has_exec = paused_outer.as_deref() == Some(buf.class.as_str());
+                let full_path = buf.path.clone();
+                let theme = self.theme.clone();
+                div()
+                    .id(("source-file-tab", i))
+                    .debug_selector(move || format!("source-file-tab-{i}"))
+                    .h(px(26.))
+                    .px_2()
+                    .flex_shrink_0()
+                    .max_w(px(220.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(self.theme.color(if is_active {
+                        "lighter_background"
+                    } else {
+                        "dark_background"
+                    }))
+                    .text_color(self.theme.color(if is_active {
+                        "foreground"
+                    } else {
+                        "muted"
+                    }))
+                    .hover(|s| s.bg(self.theme.color("selection")))
+                    .when(has_exec, |s| {
+                        s.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(self.theme.color("accent")),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(can_close, |s| {
+                        s.child(
+                            div()
+                                .id(("close-source-tab", i))
+                                .debug_selector(move || format!("close-source-tab-{i}"))
+                                .size(px(16.))
+                                .rounded(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|h| h.bg(self.theme.color("background")))
+                                .child(
+                                    self.icon("close")
+                                        .size(px(10.))
+                                        .text_color(self.theme.color("muted")),
+                                )
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.close_source_tab(i, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip {
+                            label: full_path.clone(),
+                            theme: theme.clone(),
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |s, _, _, cx| {
+                            s.close_source_tab(i, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.switch_source_tab(i, true, cx);
+                        cx.notify();
+                    }))
+            })
+            .collect();
+
+        div()
+            .h(px(32.))
+            .flex_shrink_0()
+            .px_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .bg(self.theme.color("dark_background"))
+            .border_b_1()
+            .border_color(self.theme.color("subtle_border"))
+            .child(
+                div()
+                    .id("source-nav-back")
+                    .size(px(24.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(can_back, |s| {
+                        s.cursor_pointer()
+                            .hover(|h| h.bg(self.theme.color("lighter_background")))
+                    })
+                    .when(!can_back, |s| s.opacity(0.32))
+                    .child(self.icon("back").size(px(13.)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.nav_back(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("source-nav-forward")
+                    .size(px(24.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(can_forward, |s| {
+                        s.cursor_pointer()
+                            .hover(|h| h.bg(self.theme.color("lighter_background")))
+                    })
+                    .when(!can_forward, |s| s.opacity(0.32))
+                    .child(self.icon("chevron-right").size(px(13.)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.nav_forward(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .bg(self.theme.color("subtle_border")),
+            )
+            .child(
+                div()
+                    .id("source-file-tabs")
+                    .track_scroll(&self.file_tabs_scroll)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .overflow_y_hidden()
+                    .children(tabs),
+            )
+            .child(
+                div()
+                    .id("source-quick-open-btn")
+                    .debug_selector(|| "source-quick-open-btn".into())
+                    .size(px(24.))
+                    .rounded(px(4.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|h| h.bg(self.theme.color("lighter_background")))
+                    .child(self.icon("plus").size(px(13.)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.show_quick_open(cx);
+                    })),
+            )
+    }
+
     fn render_dock_content(&mut self, tab: Tab, rect: Rect, cx: &mut Context<Self>) -> AnyElement {
         match tab {
             Tab::Source => {
                 self.tab = "Source".into();
                 self.editor_width = (rect.w - 2.).max(0.);
+                let file_bar = self.source_file_bar(cx).into_any_element();
                 let editor = self.source_editor(cx).into_any_element();
+                let match_label = if self.search_matches.is_empty() {
+                    if self.search_input.read(cx).content.is_empty() {
+                        String::new()
+                    } else {
+                        "0 matches".into()
+                    }
+                } else {
+                    format!("{} / {}", self.search_cursor + 1, self.search_matches.len())
+                };
                 div()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .child(file_bar)
                     .when(self.path_open, |s| {
                         s.child(
                             div()
@@ -361,8 +647,112 @@ impl Debugger {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .border_b_1()
+                                .border_color(self.theme.color("subtle_border"))
                                 .child(div().flex_1().min_w_0().child(self.fields[6].clone()))
                                 .child(self.control("file", "Load", "open", cx)),
+                        )
+                    })
+                    .when(self.search_open, |s| {
+                        s.child(
+                            div()
+                                .p_1()
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .bg(self.theme.color("dark_background"))
+                                .border_b_1()
+                                .border_color(self.theme.color("subtle_border"))
+                                .child(
+                                    self.icon("search")
+                                        .size(px(14.))
+                                        .text_color(self.theme.color("muted")),
+                                )
+                                .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                                .when(!match_label.is_empty(), |bar| {
+                                    bar.child(
+                                        div()
+                                            .px_1()
+                                            .text_xs()
+                                            .text_color(self.theme.color("muted"))
+                                            .child(match_label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("search-prev")
+                                        .p_1()
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(self.theme.color("selection")))
+                                        .child(self.icon("up").size(px(13.)))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.step_search(false);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("search-next")
+                                        .p_1()
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(self.theme.color("selection")))
+                                        .child(self.icon("chevron-down").size(px(13.)))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.step_search(true);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("search-close")
+                                        .p_1()
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(self.theme.color("selection")))
+                                        .child(self.icon("close").size(px(12.)))
+                                        .on_click(cx.listener(|s, _, window, cx| {
+                                            s.search_open = false;
+                                            window.focus(&s.focus);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.goto_open, |s| {
+                        s.child(
+                            div()
+                                .p_1()
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(self.theme.color("dark_background"))
+                                .border_b_1()
+                                .border_color(self.theme.color("subtle_border"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(self.theme.color("muted"))
+                                        .child("Go to line"),
+                                )
+                                .child(div().flex_1().min_w_0().child(self.goto_input.clone()))
+                                .child(
+                                    div()
+                                        .id("goto-close")
+                                        .p_1()
+                                        .rounded(px(3.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(self.theme.color("selection")))
+                                        .child(self.icon("close").size(px(12.)))
+                                        .on_click(cx.listener(|s, _, window, cx| {
+                                            s.goto_open = false;
+                                            window.focus(&s.focus);
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
                     .child(editor)
@@ -371,6 +761,10 @@ impl Debugger {
                             .h(px(22.))
                             .flex_shrink_0()
                             .px_2()
+                            .flex()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(self.theme.color("subtle_border"))
                             .text_xs()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -413,6 +807,24 @@ impl Debugger {
                     .flex_1()
                     .min_h_0()
                     .overflow_scroll()
+                    .when(self.java_stack.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .p_5()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(self.theme.color("muted"))
+                                .child(
+                                    self.icon("stack")
+                                        .size(px(18.))
+                                        .text_color(self.theme.color("muted")),
+                                )
+                                .child("No stack frames"),
+                        )
+                    })
                     .children(
                         self.java_stack
                             .iter()
@@ -470,6 +882,24 @@ impl Debugger {
                     .flex_1()
                     .min_h_0()
                     .overflow_scroll()
+                    .when(self.java_threads.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .p_5()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(self.theme.color("muted"))
+                                .child(
+                                    self.icon("link")
+                                        .size(px(18.))
+                                        .text_color(self.theme.color("muted")),
+                                )
+                                .child("No active threads"),
+                        )
+                    })
                     .children(
                         self.java_threads
                             .iter()
@@ -502,11 +932,14 @@ impl Debugger {
 
 impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.has_active_motion() {
+            window.request_animation_frame();
+        }
         let rect = Rect {
             x: 4.,
-            y: 39.,
+            y: 40.,
             w: (f32::from(window.viewport_size().width) - 8.).max(0.),
-            h: (f32::from(window.viewport_size().height) - 68.).max(0.),
+            h: (f32::from(window.viewport_size().height) - 70.).max(0.),
         };
         let root = self.layout.root.clone();
         let workspace = self.render_dock_node(&root, rect, cx);
@@ -522,6 +955,91 @@ impl Render for Debugger {
             .text_size(px(14.))
             .on_action(cx.listener(|s, _: &OpenFile, _, cx| {
                 s.show_file_picker(cx);
+            }))
+            .on_action(cx.listener(|s, _: &QuickOpenFile, _, cx| {
+                s.show_quick_open(cx);
+            }))
+            .on_action(cx.listener(|s, _: &CloseSourceTab, _, cx| {
+                s.close_source_tab(s.active_file, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|s, _: &NextSourceTab, _, cx| {
+                if s.open_files.len() > 1 {
+                    let next = (s.active_file + 1) % s.open_files.len();
+                    s.switch_source_tab(next, true, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &PrevSourceTab, _, cx| {
+                if s.open_files.len() > 1 {
+                    let prev = if s.active_file == 0 {
+                        s.open_files.len() - 1
+                    } else {
+                        s.active_file - 1
+                    };
+                    s.switch_source_tab(prev, true, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &NavBack, _, cx| {
+                if s.file_picker.is_none() && s.quick_open.is_none() {
+                    s.nav_back(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &NavForward, _, cx| {
+                if s.file_picker.is_none() && s.quick_open.is_none() {
+                    s.nav_forward(cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &FindInFile, window, cx| {
+                s.open_find(window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &FindNext, _, cx| {
+                if s.search_open {
+                    s.step_search(true);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &FindPrev, _, cx| {
+                if s.search_open {
+                    s.step_search(false);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &GoToLine, window, cx| {
+                s.open_goto(window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ConsoleHistoryPrev, window, cx| {
+                if s.fields[5].focus_handle(cx).is_focused(window) && !s.console_history.is_empty()
+                {
+                    let next = match s.console_history_index {
+                        None => s.console_history.len() - 1,
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    s.console_history_index = Some(next);
+                    let entry = s.console_history[next].clone();
+                    s.fields[5].update(cx, |input, cx| input.set_content(&entry, cx));
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &ConsoleHistoryNext, window, cx| {
+                if s.fields[5].focus_handle(cx).is_focused(window) {
+                    if let Some(i) = s.console_history_index {
+                        if i + 1 < s.console_history.len() {
+                            let next = i + 1;
+                            s.console_history_index = Some(next);
+                            let entry = s.console_history[next].clone();
+                            s.fields[5].update(cx, |input, cx| input.set_content(&entry, cx));
+                        } else {
+                            s.console_history_index = None;
+                            s.fields[5].update(cx, |input, cx| input.set_content("", cx));
+                        }
+                        cx.notify();
+                    }
+                }
             }))
             .on_action(cx.listener(|s, _: &ZoomIn, _, cx| {
                 s.set_text_zoom(s.text_zoom + 0.1, cx);
@@ -580,6 +1098,21 @@ impl Render for Debugger {
                 cx.notify();
             }))
             .on_action(cx.listener(|s, _: &SendCommand, window, cx| {
+                if s.search_open && s.search_input.focus_handle(cx).is_focused(window) {
+                    s.step_search(true);
+                    cx.notify();
+                    return;
+                }
+                if s.goto_open && s.goto_input.focus_handle(cx).is_focused(window) {
+                    let raw = s.goto_input.read(cx).content.trim().to_string();
+                    if let Ok(line) = raw.parse::<usize>() {
+                        s.jump_to_source_line(line);
+                        s.goto_open = false;
+                        window.focus(&s.focus);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let action = if s.fields[7].focus_handle(cx).is_focused(window) {
                     if s.native.session.is_some() {
                         "native-method"
@@ -596,12 +1129,21 @@ impl Render for Debugger {
                 s.act(action, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|s, _: &DismissMenu, _, cx| {
+            .on_action(cx.listener(|s, _: &DismissMenu, window, cx| {
                 s.menu = None;
                 s.dragging_tab = false;
+                if s.search_open || s.goto_open {
+                    s.search_open = false;
+                    s.goto_open = false;
+                    window.focus(&s.focus);
+                }
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(|s, _, _, _| s.scroll_motion = None))
+            .on_scroll_wheel(cx.listener(|s, _, _, _| {
+                s.scroll_motion = None;
+                s.bytecode_scroll_motion = None;
+                s.native_scroll_motion = None;
+            }))
             .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
                 if let Some((id, axis, rect)) = s.split_drag {
                     let ratio = if axis == Axis::Horizontal {
@@ -642,10 +1184,13 @@ impl Render for Debugger {
                     .min_w_0()
                     .child(workspace),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(cx))
             .when(self.menu.is_some(), |s| s.child(self.rad_menu_popup(cx)))
             .when(self.file_picker.is_some(), |s| {
                 s.child(self.render_file_picker(window, cx))
+            })
+            .when(self.quick_open.is_some(), |s| {
+                s.child(self.render_quick_open(window, cx))
             })
     }
 }
@@ -753,7 +1298,7 @@ mod interaction_tests {
 }
 
 impl Debugger {
-    fn status_bar(&self) -> impl IntoElement {
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.status.contains("error")
             || self.status.starts_with("Cannot")
             || self.status.starts_with("Native debugger:");
@@ -767,54 +1312,77 @@ impl Debugger {
             ("code", "muted")
         };
         let status = self.status.clone();
-        let theme = self.theme.clone();
+        let zoom_pct = (self.text_zoom * 100.).round() as i32;
+        let short_file = std::path::Path::new(&self.source_path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         div()
-            .h(px(25.))
+            .h(px(26.))
             .flex_shrink_0()
             .px_3()
             .flex()
             .items_center()
+            .gap_3()
+            .text_xs()
+            .bg(self.theme.color("dark_background"))
             .border_t_1()
-            .border_color(self.theme.color("selection"))
+            .border_color(self.theme.color("border"))
             .child(
                 div()
                     .id("debugger-status")
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .child(
                         self.icon(icon)
                             .size(px(13.))
                             .text_color(self.theme.color(role)),
                     )
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| Tip {
-                            label: status.clone(),
-                            theme: theme.clone(),
-                        })
-                        .into()
-                    }),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(self.theme.color(if error {
+                                "red"
+                            } else {
+                                "foreground"
+                            }))
+                            .child(status),
+                    ),
             )
-            .child(div().flex_1())
+            .when(zoom_pct != 100, |bar| {
+                bar.child(
+                    div()
+                        .id("status-zoom")
+                        .px_1()
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .text_color(self.theme.color("muted"))
+                        .hover(|s| s.bg(self.theme.color("lighter_background")))
+                        .child(format!("{zoom_pct}%"))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.set_text_zoom(1., cx);
+                        })),
+                )
+            })
             .when_some(self.current_line, |bar, line| {
-                let theme = self.theme.clone();
-                let label = format!("{} · Line {line}", self.source_path);
                 bar.child(
                     div()
                         .id("source-location")
                         .flex()
                         .items_center()
+                        .gap_1()
+                        .text_color(self.theme.color("muted"))
                         .child(
                             self.icon("into")
-                                .size(px(13.))
-                                .text_color(self.theme.color("muted")),
+                                .size(px(12.))
+                                .text_color(self.theme.color("accent")),
                         )
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| Tip {
-                                label: label.clone(),
-                                theme: theme.clone(),
-                            })
-                            .into()
-                        }),
+                        .child(format!("{short_file}:{line}")),
                 )
             })
     }

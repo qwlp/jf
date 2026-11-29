@@ -1,5 +1,5 @@
-//! A themed, keyboard-accessible source browser. Directory reads are shallow.
-use crate::*;
+//! A themed, keyboard-accessible source browser with breadcrumbs, fuzzy filtering, and live preview.
+use crate::{fuzzy, *};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -7,6 +7,14 @@ struct Entry {
     path: PathBuf,
     name: String,
     directory: bool,
+    size: Option<u64>,
+    positions: Vec<usize>,
+}
+
+struct FilePreview {
+    path: PathBuf,
+    lines: Vec<SharedString>,
+    highlights: Vec<Vec<(std::ops::Range<usize>, &'static str)>>,
 }
 
 pub struct Picker {
@@ -21,14 +29,26 @@ pub struct Picker {
     error: Option<String>,
     history: Vec<PathBuf>,
     history_index: usize,
+    preview: Option<FilePreview>,
     scroll: UniformListScrollHandle,
     focus_pending: bool,
     _subscription: Subscription,
 }
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 impl Picker {
     fn refresh(&mut self, cx: &App) {
-        let query = self.filter.read(cx).content.to_lowercase();
-        self.visible = self
+        let query = self.filter.read(cx).content.to_string();
+        let mut matched: Vec<(i32, Entry)> = self
             .entries
             .iter()
             .filter(|entry| {
@@ -36,12 +56,54 @@ impl Picker {
                     && (entry.directory
                         || !self.java_only
                         || entry.path.extension().is_some_and(|e| e == "java"))
-                    && entry.name.to_lowercase().contains(&query)
             })
-            .cloned()
+            .filter_map(|entry| {
+                let m = fuzzy::fuzzy_match(&query, &entry.name)?;
+                let mut e = entry.clone();
+                e.positions = m.positions;
+                Some((m.score, e))
+            })
             .collect();
+        if !query.trim().is_empty() {
+            matched.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| (!a.1.directory).cmp(&(!b.1.directory)))
+                    .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+            });
+        }
+        self.visible = matched.into_iter().map(|(_, e)| e).collect();
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.update_preview();
+    }
+
+    fn update_preview(&mut self) {
+        let Some(entry) = self.visible.get(self.selected) else {
+            self.preview = None;
+            return;
+        };
+        if entry.directory {
+            self.preview = None;
+            return;
+        }
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.path == entry.path)
+        {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(&entry.path) else {
+            self.preview = None;
+            return;
+        };
+        let snippet: String = raw.lines().take(40).collect::<Vec<_>>().join("\n");
+        let (lines, highlights) = tokenize_java_source(&snippet);
+        self.preview = Some(FilePreview {
+            path: entry.path.clone(),
+            lines,
+            highlights,
+        });
     }
 }
 
@@ -50,6 +112,7 @@ impl Debugger {
         if self.file_picker.is_some() {
             return;
         }
+        self.quick_open = None;
         let directory = Path::new(&self.source_path)
             .canonicalize()
             .ok()
@@ -57,7 +120,7 @@ impl Debugger {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
         let location = cx.new(|cx| TextInput::new(&directory.to_string_lossy(), cx));
-        let filter = cx.new(|cx| TextInput::new("", cx).with_placeholder("Filter files…"));
+        let filter = cx.new(|cx| TextInput::new("", cx).with_placeholder("Fuzzy filter files…"));
         let subscription = cx.observe(&filter, |s, _, cx| {
             if let Some(picker) = &mut s.file_picker {
                 picker.refresh(cx);
@@ -76,6 +139,7 @@ impl Debugger {
             error: None,
             history: vec![],
             history_index: 0,
+            preview: None,
             scroll: UniformListScrollHandle::new(),
             focus_pending: true,
             _subscription: subscription,
@@ -91,17 +155,35 @@ impl Debugger {
             let mut entries = Vec::new();
             for entry in std::fs::read_dir(&path)? {
                 let entry = entry?;
-                // Skip broken links; follow ordinary symlink directories and source files.
-                let Ok(metadata) = std::fs::metadata(entry.path()) else {
+                let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
-                if !metadata.is_dir() && !metadata.is_file() {
+                let (is_dir, is_file, size) = if file_type.is_symlink() {
+                    let Ok(metadata) = std::fs::metadata(entry.path()) else {
+                        continue;
+                    };
+                    (
+                        metadata.is_dir(),
+                        metadata.is_file(),
+                        metadata.is_file().then(|| metadata.len()),
+                    )
+                } else {
+                    let size = if file_type.is_file() {
+                        entry.metadata().ok().map(|m| m.len())
+                    } else {
+                        None
+                    };
+                    (file_type.is_dir(), file_type.is_file(), size)
+                };
+                if !is_dir && !is_file {
                     continue;
                 }
                 entries.push(Entry {
                     path: entry.path(),
                     name: entry.file_name().to_string_lossy().into_owned(),
-                    directory: metadata.is_dir(),
+                    directory: is_dir,
+                    size,
+                    positions: Vec::new(),
                 });
             }
             entries.sort_by_cached_key(|e| (!e.directory, e.name.to_lowercase(), e.name.clone()));
@@ -194,6 +276,12 @@ impl Debugger {
                 self.picker_directory(path, false, cx);
                 return;
             }
+            "forward" if picker.history_index + 1 < picker.history.len() => {
+                picker.history_index += 1;
+                let path = picker.history[picker.history_index].clone();
+                self.picker_directory(path, false, cx);
+                return;
+            }
             "home" => std::env::var_os("HOME").map(PathBuf::from),
             "project" => std::env::current_dir().ok(),
             "hidden" => {
@@ -240,12 +328,12 @@ impl Debugger {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .rounded(px(3.))
+            .rounded(px(4.))
             .bg(self
                 .theme
                 .color(if active { "selection" } else { "background" }))
             .hover(|s| s.bg(self.theme.color("selection")))
-            .child(self.icon(icon).size(px(16.)))
+            .child(self.icon(icon).size(px(15.)))
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
                     label: tip.clone(),
@@ -269,6 +357,7 @@ impl Debugger {
             picker.focus_pending = false;
             window.focus(&picker.filter.focus_handle(cx));
         }
+        let directory_path = picker.directory.clone();
         let directory = picker.directory.to_string_lossy().into_owned();
         let location = picker.location.clone();
         let filter = picker.filter.clone();
@@ -282,31 +371,117 @@ impl Debugger {
             .get(picker.selected)
             .map(|entry| entry.name.clone())
             .unwrap_or_default();
-        let rows = uniform_list("file-picker-list", count, cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
-            range.map(|index| {
-                let picker = s.file_picker.as_ref().unwrap();
-                let entry = &picker.visible[index];
-                div().id(("picker-entry", index)).debug_selector(move || format!("picker-row-{index}"))
-                    .h(px(29.)).w_full().px_3().flex().items_center().gap_2().cursor_pointer()
-                    .bg(s.theme.color(if picker.selected == index { "selection" } else { "background" }))
-                    .hover(|style| style.bg(s.theme.color("lighter_background")))
-                    .child(s.icon(if entry.directory { "folder" } else { "file" }).size(px(15.)).text_color(s.theme.color(if entry.directory { "blue" } else { "muted" })))
-                    .child(div().flex_1().min_w_0().truncate().child(entry.name.clone()))
-                    .when(entry.directory, |row| row.child(s.icon("into").size(px(12.)).text_color(s.theme.color("muted"))))
-                    .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
-                        if let Some(picker) = &mut s.file_picker {
-                            picker.selected = index;
-                            window.focus(&picker.filter.focus_handle(cx));
-                        }
-                        if matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2) {
-                            // Mouse selection must not interpret the location field as a command.
-                            if let Some(picker) = &s.file_picker { window.focus(&picker.filter.focus_handle(cx)); }
-                            s.accept_file_picker(window, cx);
-                        }
-                        cx.stop_propagation(); cx.notify();
-                    }))
-            }).collect::<Vec<_>>()
-        })).track_scroll(scroll).w_full().flex_1().min_h_0();
+        let preview_lines: Vec<(SharedString, Vec<(std::ops::Range<usize>, &'static str)>)> =
+            picker
+                .preview
+                .as_ref()
+                .map(|p| {
+                    p.lines
+                        .iter()
+                        .cloned()
+                        .zip(p.highlights.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+        let preview_title = picker
+            .preview
+            .as_ref()
+            .and_then(|p| p.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+
+        // Build clickable breadcrumb segments from the current directory.
+        let mut breadcrumbs: Vec<(String, PathBuf)> = Vec::new();
+        let mut acc = PathBuf::new();
+        for comp in directory_path.components() {
+            acc.push(comp);
+            let label = match comp {
+                std::path::Component::RootDir => "/".into(),
+                _ => comp.as_os_str().to_string_lossy().into_owned(),
+            };
+            breadcrumbs.push((label, acc.clone()));
+        }
+        if breadcrumbs.len() > 5 {
+            let start = breadcrumbs.len() - 5;
+            breadcrumbs = breadcrumbs.split_off(start);
+        }
+
+        let rows = uniform_list(
+            "file-picker-list",
+            count,
+            cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                let accent = s.theme.color("accent");
+                range
+                    .map(|index| {
+                        let picker = s.file_picker.as_ref().unwrap();
+                        let entry = &picker.visible[index];
+                        div()
+                            .id(("picker-entry", index))
+                            .debug_selector(move || format!("picker-row-{index}"))
+                            .h(px(29.))
+                            .w_full()
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .bg(s.theme.color(if picker.selected == index {
+                                "selection"
+                            } else {
+                                "background"
+                            }))
+                            .hover(|style| style.bg(s.theme.color("lighter_background")))
+                            .child(
+                                s.icon(if entry.directory { "folder" } else { "file" })
+                                    .size(px(15.))
+                                    .text_color(s.theme.color(if entry.directory {
+                                        "blue"
+                                    } else {
+                                        "muted"
+                                    })),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                fuzzy::highlighted_text(&entry.name, &entry.positions, accent),
+                            ))
+                            .when_some(entry.size, |row, size| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(s.theme.color("muted"))
+                                        .child(format_size(size)),
+                                )
+                            })
+                            .when(entry.directory, |row| {
+                                row.child(
+                                    s.icon("chevron-right")
+                                        .size(px(12.))
+                                        .text_color(s.theme.color("muted")),
+                                )
+                            })
+                            .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                                if let Some(picker) = &mut s.file_picker {
+                                    picker.selected = index;
+                                    picker.update_preview();
+                                    window.focus(&picker.filter.focus_handle(cx));
+                                }
+                                if matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2)
+                                {
+                                    if let Some(picker) = &s.file_picker {
+                                        window.focus(&picker.filter.focus_handle(cx));
+                                    }
+                                    s.accept_file_picker(window, cx);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(scroll)
+        .w_full()
+        .flex_1()
+        .min_h_0();
+
         div()
             .id("file-picker-overlay")
             .debug_selector(|| "file-picker-overlay".into())
@@ -349,6 +524,8 @@ impl Debugger {
                     s.picker_command("parent", window, cx);
                 } else if modifiers.alt && key == "left" {
                     s.picker_command("back", window, cx);
+                } else if modifiers.alt && key == "right" {
+                    s.picker_command("forward", window, cx);
                 } else if modifiers.control && (key == "l" || key == "f") {
                     if let Some(picker) = &s.file_picker {
                         window.focus(&if key == "l" {
@@ -368,6 +545,7 @@ impl Debugger {
                         picker
                             .scroll
                             .scroll_to_item(picker.selected, ScrollStrategy::Center);
+                        picker.update_preview();
                     }
                 } else if key.starts_with('f') && key[1..].parse::<u8>().is_ok() {
                     // Do not run debugger shortcuts behind a modal dialog.
@@ -382,30 +560,43 @@ impl Debugger {
                 div()
                     .id("file-picker-dialog")
                     .debug_selector(|| "file-picker-dialog".into())
-                    .w(px(760.))
+                    .w(px(920.))
                     .max_w(relative(0.94))
-                    .h(px(540.))
+                    .h(px(580.))
                     .max_h(relative(0.9))
                     .flex()
                     .flex_col()
                     .min_h_0()
-                    .rounded(px(5.))
+                    .rounded(px(6.))
                     .shadow_lg()
                     .border_1()
-                    .border_color(self.theme.color("muted"))
+                    .border_color(self.theme.color("border"))
                     .bg(self.theme.color("background"))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(42.))
+                            .h(px(40.))
                             .flex_shrink_0()
                             .px_3()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(self.icon("folder").size(px(17.)))
-                            .child("Open file")
+                            .bg(self.theme.color("dark_background"))
+                            .border_b_1()
+                            .border_color(self.theme.color("subtle_border"))
+                            .child(
+                                self.icon("folder")
+                                    .size(px(16.))
+                                    .text_color(self.theme.color("blue")),
+                            )
+                            .child(div().text_sm().child("Open file"))
                             .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.theme.color("muted"))
+                                    .child("Tip: Ctrl+P for workspace quick open"),
+                            )
                             .child(self.picker_button(
                                 "close",
                                 "Cancel · Esc",
@@ -417,11 +608,20 @@ impl Debugger {
                     .child(
                         div()
                             .px_2()
-                            .pb_2()
+                            .py_1()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .border_b_1()
+                            .border_color(self.theme.color("subtle_border"))
                             .child(self.picker_button("back", "Back · Alt+Left", "back", false, cx))
+                            .child(self.picker_button(
+                                "chevron-right",
+                                "Forward · Alt+Right",
+                                "forward",
+                                false,
+                                cx,
+                            ))
                             .child(self.picker_button(
                                 "up",
                                 "Parent folder · Alt+Up",
@@ -441,11 +641,54 @@ impl Debugger {
                     )
                     .child(
                         div()
+                            .h(px(26.))
+                            .flex_shrink_0()
                             .px_3()
-                            .pb_2()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .bg(self.theme.color("dark_background"))
+                            .border_b_1()
+                            .border_color(self.theme.color("subtle_border"))
+                            .text_xs()
+                            .overflow_hidden()
+                            .children(breadcrumbs.into_iter().enumerate().map(|(i, (label, path))| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(i > 0, |s| {
+                                        s.child(
+                                            div()
+                                                .text_color(self.theme.color("muted"))
+                                                .child("/"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("picker-crumb", i))
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .cursor_pointer()
+                                            .text_color(self.theme.color("foreground"))
+                                            .hover(|s| s.bg(self.theme.color("selection")))
+                                            .child(label)
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.picker_directory(path.clone(), true, cx);
+                                                cx.stop_propagation();
+                                            })),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .border_b_1()
+                            .border_color(self.theme.color("subtle_border"))
                             .child(
                                 self.icon("search")
                                     .size(px(15.))
@@ -467,35 +710,122 @@ impl Debugger {
                                 cx,
                             )),
                     )
-                    .child(div().h(px(1.)).bg(self.theme.color("selection")))
-                    .when(count == 0, |panel| {
-                        panel.child(
-                            div()
-                                .p_3()
-                                .text_color(self.theme.color("muted"))
-                                .child("No matching files"),
-                        )
-                    })
-                    .child(rows)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .when(count == 0, |panel| {
+                                        panel.child(
+                                            div()
+                                                .p_4()
+                                                .text_xs()
+                                                .text_color(self.theme.color("muted"))
+                                                .child("No matching files"),
+                                        )
+                                    })
+                                    .child(rows),
+                            )
+                            .child(
+                                div()
+                                    .w(px(380.))
+                                    .flex_shrink_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .border_l_1()
+                                    .border_color(self.theme.color("subtle_border"))
+                                    .bg(self.theme.color("dark_background"))
+                                    .child(
+                                        div()
+                                            .h(px(26.))
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .border_b_1()
+                                            .border_color(self.theme.color("subtle_border"))
+                                            .text_xs()
+                                            .text_color(self.theme.color("muted"))
+                                            .child(
+                                                preview_title
+                                                    .unwrap_or_else(|| "Preview".into()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("picker-preview")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_hidden()
+                                            .p_2()
+                                            .text_xs()
+                                            .when(preview_lines.is_empty(), |p| {
+                                                p.child(
+                                                    div()
+                                                        .p_2()
+                                                        .text_color(self.theme.color("muted"))
+                                                        .child("Select a file to preview"),
+                                                )
+                                            })
+                                            .children(preview_lines.into_iter().enumerate().map(
+                                                |(i, (line, spans))| {
+                                                    div()
+                                                        .h(px(18.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w(px(24.))
+                                                                .flex_shrink_0()
+                                                                .text_color(
+                                                                    self.theme.color("muted"),
+                                                                )
+                                                                .child(format!("{:>2}", i + 1)),
+                                                        )
+                                                        .child(styled_source_line(
+                                                            line,
+                                                            &spans,
+                                                            &self.theme,
+                                                        ))
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
                     .when_some(error, |panel, error| {
                         panel.child(
                             div()
                                 .px_3()
                                 .py_1()
+                                .border_t_1()
+                                .border_color(self.theme.color("subtle_border"))
                                 .text_xs()
                                 .text_color(self.theme.color("red"))
                                 .child(error),
                         )
                     })
-                    .child(div().h(px(1.)).bg(self.theme.color("selection")))
                     .child(
                         div()
-                            .h(px(46.))
+                            .h(px(42.))
                             .flex_shrink_0()
                             .px_3()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .bg(self.theme.color("dark_background"))
+                            .border_t_1()
+                            .border_color(self.theme.color("subtle_border"))
                             .child(div().flex_1().min_w_0().text_xs().truncate().child(
                                 if selected.is_empty() {
                                     directory
@@ -509,12 +839,13 @@ impl Debugger {
                                     .debug_selector(|| "picker-open".into())
                                     .px_3()
                                     .py_1()
-                                    .rounded(px(3.))
+                                    .rounded(px(4.))
                                     .cursor_pointer()
                                     .bg(self.theme.color("selection"))
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .text_xs()
                                     .child(self.icon("file").size(px(14.)))
                                     .child("Open")
                                     .on_click(cx.listener(|s, _, window, cx| {

@@ -207,7 +207,7 @@ impl Debugger {
                 NativeAction::ThreadLock(self.native.thread_lock)
             }
             "send" | "watch" => {
-                self.log.push_str(
+                self.append_log(
                     "\nJava console commands and watches require a Java debug session.\n",
                 );
                 return true;
@@ -264,7 +264,7 @@ impl Debugger {
         let changed = !events.is_empty();
         for event in events {
             match event {
-                Event::Log(text) => self.log.push_str(&text),
+                Event::Log(text) => self.append_log(&text),
                 Event::Catalog(catalog) => {
                     self.native.methods = catalog.live_methods();
                     self.native.catalog = catalog;
@@ -332,7 +332,13 @@ impl Debugger {
                         self.bytecode_row = None;
                         self.execution_motion = None;
                     }
+                    let pc = snapshot.pc;
                     self.native.record_stop(snapshot, self.code_row_height());
+                    if self.native.follow {
+                        if let Some(row) = self.native.code.iter().position(|i| i.address == pc) {
+                            self.follow_native(row, false);
+                        }
+                    }
                 }
                 Event::Exited => {
                     self.native.session = None;

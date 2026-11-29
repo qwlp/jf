@@ -126,13 +126,12 @@ impl Debugger {
             let path = std::path::Path::new(&self.source_root)
                 .join(format!("{}.java", outer.replace('.', "/")));
             if let Ok(source) = std::fs::read_to_string(&path) {
-                self.source_lines = source
-                    .lines()
-                    .map(|l| l.replace('\t', "    ").into())
-                    .collect();
-                self.source = source;
-                self.source_class = outer.into();
-                self.source_path = path.to_string_lossy().into_owned();
+                self.open_or_activate_buffer(
+                    path.to_string_lossy().into_owned(),
+                    outer.into(),
+                    source,
+                    true,
+                );
                 self.execution_motion = None;
                 self.line_trail = None;
             }
@@ -350,8 +349,9 @@ impl Debugger {
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .flex_1()
                 .min_h_0()
-                .border_1()
-                .border_color(self.theme.color("selection"))
+                .border_t_1()
+                .border_b_1()
+                .border_color(self.theme.color("subtle_border"))
                 .bg(self.theme.color("background")),
             )
             .child(

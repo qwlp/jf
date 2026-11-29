@@ -24,6 +24,7 @@ impl Debugger {
         }
         self.scroll_motion = None;
         self.bytecode_scroll_motion = None;
+        self.native_scroll_motion = None;
         // Keep the same topmost line visible in both independently scrolled panes.
         for scroll in [
             &self.editor_scroll,

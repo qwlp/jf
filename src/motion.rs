@@ -68,6 +68,59 @@ impl Debugger {
             self.scroll_motion = Some(motion);
         }
     }
+    pub fn has_active_motion(&self) -> bool {
+        self.bytecode_scroll_motion.is_some()
+            || self.scroll_motion.is_some()
+            || self.native_scroll_motion.is_some()
+            || self.line_trail.is_some()
+            || !self.value_changes.is_empty()
+            || self
+                .execution_motion
+                .as_ref()
+                .is_some_and(|t| (t.value - t.target).abs() > 0.001)
+            || self
+                .bytecode_motion
+                .as_ref()
+                .is_some_and(|t| (t.value - t.target).abs() > 0.001)
+            || self
+                .native_motion
+                .as_ref()
+                .is_some_and(|t| (t.value - t.target).abs() > 0.001)
+    }
+    pub fn follow_native(&mut self, row: usize, center: bool) {
+        let now = Instant::now();
+        if let Some(marker) = &mut self.native_motion {
+            if (marker.value - row as f32).abs() > 14. {
+                *marker = Tween::new(row as f32);
+            } else {
+                marker.retarget(row as f32, now);
+            }
+        } else {
+            self.native_motion = Some(Tween::new(row as f32));
+        }
+        let row_height = self.code_row_height();
+        let handle = self.native.scroll.0.borrow().base_handle.clone();
+        let height = f32::from(handle.bounds().size.height);
+        if center || height < row_height * 2. {
+            self.native_scroll_motion = None;
+            self.native.scroll.scroll_to_item(
+                row,
+                if center {
+                    ScrollStrategy::Center
+                } else {
+                    ScrollStrategy::Top
+                },
+            );
+            return;
+        }
+        let offset = f32::from(handle.offset().y);
+        let target = follow_offset(row + 1, self.native.code.len(), height, offset, row_height);
+        if (target - offset).abs() > 0.5 {
+            let mut motion = Tween::new(offset);
+            motion.retarget(target, now);
+            self.native_scroll_motion = Some(motion);
+        }
+    }
     pub fn advance_motion(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
@@ -75,6 +128,9 @@ impl Debugger {
             changed |= t.advance(now);
         }
         if let Some(t) = &mut self.execution_motion {
+            changed |= t.advance(now);
+        }
+        if let Some(t) = &mut self.native_motion {
             changed |= t.advance(now);
         }
         if let Some(t) = &mut self.bytecode_scroll_motion {
@@ -97,6 +153,16 @@ impl Debugger {
                 self.scroll_motion = None;
             }
         }
+        if let Some(t) = &mut self.native_scroll_motion {
+            changed |= t.advance(now);
+            let handle = self.native.scroll.0.borrow().base_handle.clone();
+            let mut offset = handle.offset();
+            offset.y = px(t.value);
+            handle.set_offset(offset);
+            if (t.value - t.target).abs() < 0.1 {
+                self.native_scroll_motion = None;
+            }
+        }
         if let Some((_, start)) = self.line_trail {
             changed = true;
             if now.duration_since(start) > Duration::from_millis(180) {
@@ -115,6 +181,8 @@ impl Debugger {
         self.bytecode_scroll_motion = None;
         self.execution_motion = None;
         self.scroll_motion = None;
+        self.native_motion = None;
+        self.native_scroll_motion = None;
         self.line_trail = None;
         self.value_changes.clear();
     }

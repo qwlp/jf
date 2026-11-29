@@ -132,10 +132,27 @@ impl Debugger {
         }
         rows
     }
-    fn inspection_cell(
+    fn format_node_tooltip(node: &Node, previous: Option<String>) -> String {
+        let mut tooltip = format!(
+            "{}\n{}\nRuntime: {}\nDeclared: {}{}\n{}",
+            node.name,
+            node.summary,
+            node.type_name,
+            node.declared_type,
+            node.object_id
+                .map(|id| format!("\nObject #{id}"))
+                .unwrap_or_default(),
+            node.detail
+        );
+        if let Some(previous) = previous {
+            tooltip.push_str(&format!("\nBefore: {previous}"));
+        }
+        tooltip
+    }
+    fn inspection_cell_lazy(
         &self,
         text: String,
-        tooltip: String,
+        node: Option<std::rc::Rc<(Node, Option<String>)>>,
         role: &str,
         width: f32,
     ) -> impl IntoElement {
@@ -151,10 +168,11 @@ impl Debugger {
             .overflow_hidden()
             .text_color(self.theme.color(role))
             .child(div().min_w_0().flex_1().truncate().child(text))
-            .when(!tooltip.is_empty(), |cell| {
+            .when_some(node, |cell, info| {
                 cell.tooltip(move |_, cx| {
+                    let label = Self::format_node_tooltip(&info.0, info.1.clone());
                     cx.new(|_| Tip {
-                        label: tooltip.clone(),
+                        label,
                         theme: theme.clone(),
                     })
                     .into()
@@ -182,23 +200,11 @@ impl Debugger {
                     .next()
                     .unwrap_or(&node.type_name)
                     .replace('$', ".");
-                let mut tooltip = format!(
-                    "{}\n{}\nRuntime: {}\nDeclared: {}{}\n{}",
-                    node.name,
-                    node.summary,
-                    node.type_name,
-                    node.declared_type,
-                    node.object_id
-                        .map(|id| format!("\nObject #{id}"))
-                        .unwrap_or_default(),
-                    node.detail
-                );
-                if changed {
-                    if let Some(previous) = self.inspection.previous_value(&id) {
-                        tooltip.push_str(&format!("\nBefore: {previous}"));
-                    }
-                }
-                let name_tip = tooltip.clone();
+                let previous = changed
+                    .then(|| self.inspection.previous_value(&id).map(str::to_owned))
+                    .flatten();
+                let tip_info = std::rc::Rc::new((node.clone(), previous));
+                let name_info = tip_info.clone();
                 let theme = self.theme.clone();
                 let can_expand = node.expandable;
                 let remove = node.name.clone();
@@ -269,20 +275,29 @@ impl Debugger {
                                     )
                                     .child(div().min_w_0().flex_1().truncate().child(node.name))
                                     .tooltip(move |_, cx| {
+                                        let label = Self::format_node_tooltip(
+                                            &name_info.0,
+                                            name_info.1.clone(),
+                                        );
                                         cx.new(|_| Tip {
-                                            label: name_tip.clone(),
+                                            label,
                                             theme: theme.clone(),
                                         })
                                         .into()
                                     }),
                             )
-                            .child(self.inspection_cell(
+                            .child(self.inspection_cell_lazy(
                                 node.summary,
-                                tooltip.clone(),
+                                Some(tip_info.clone()),
                                 if changed { "accent" } else { role },
                                 0.36,
                             ))
-                            .child(self.inspection_cell(type_name, tooltip, "muted", 0.24)),
+                            .child(self.inspection_cell_lazy(
+                                type_name,
+                                Some(tip_info),
+                                "muted",
+                                0.24,
+                            )),
                     )
                     .when(watch, |row| {
                         row.child(
@@ -342,8 +357,10 @@ impl Debugger {
                     .into_any_element()
             }
             Row::Message(text, depth) => div()
-                .h(px(26.))
+                .h(px(28.))
                 .pl(px(20. + (depth.min(16) * 12) as f32))
+                .flex()
+                .items_center()
                 .text_xs()
                 .text_color(self.theme.color("muted"))
                 .child(text)
@@ -355,6 +372,7 @@ impl Debugger {
             self.native.session.is_some() || !self.native.code.is_empty() || self.native.finished;
         let rows = if native { vec![] } else { self.value_rows() };
         let empty = rows.is_empty();
+        let row_count = rows.len();
         let error = self.inspection.error.clone().or_else(|| {
             if self.inspector_tab == "Locals" {
                 self.inspection.locals_error.clone()
@@ -383,89 +401,122 @@ impl Debugger {
                     .flex()
                     .items_center()
                     .border_b_1()
-                    .border_color(self.theme.color("lighter_background"))
+                    .border_color(self.theme.color("subtle_border"))
                     .text_xs()
                     .text_color(self.theme.color("muted"))
-                    .child(
-                        self.inspection_cell(
-                            if self.inspector_tab == "Watch" {
-                                "Expression"
-                            } else {
-                                "Name"
-                            }
-                            .into(),
-                            "".into(),
-                            "muted",
-                            0.40,
-                        ),
-                    )
-                    .child(self.inspection_cell("Value".into(), "".into(), "muted", 0.36))
-                    .child(self.inspection_cell("Type".into(), "".into(), "muted", 0.24)),
+                    .child(self.inspection_cell_lazy(
+                        if self.inspector_tab == "Watch" {
+                            "Expression"
+                        } else {
+                            "Name"
+                        }
+                        .into(),
+                        None,
+                        "muted",
+                        0.40,
+                    ))
+                    .child(self.inspection_cell_lazy("Value".into(), None, "muted", 0.36))
+                    .child(self.inspection_cell_lazy("Type".into(), None, "muted", 0.24)),
             )
-            .child(
-                div()
-                    .id("values")
-                    .w_full()
-                    .min_w_0()
+            .when(!native && !empty, |container| {
+                let rows = std::rc::Rc::new(rows);
+                container.child(
+                    uniform_list(
+                        "values",
+                        row_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|index| this.inspection_row(rows[index].clone(), index, cx))
+                                .collect()
+                        }),
+                    )
+                    .track_scroll(self.inspection_scroll.clone())
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .children(
-                        rows.into_iter()
-                            .enumerate()
-                            .map(|(index, row)| self.inspection_row(row, index, cx)),
-                    )
-                    .when(native, |s| {
-                        s.child(
-                            div()
-                                .p_3()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    self.icon("terminal")
-                                        .size(px(16.))
-                                        .text_color(self.theme.color("muted")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .child("CPU registers in Native Assembly"),
-                                )
-                                .child(self.control("bug", "", "java-launch", cx)),
-                        )
-                    })
-                    .when(!native && empty, |s| {
-                        s.child(
-                            div()
-                                .p_3()
-                                .text_xs()
-                                .text_color(self.theme.color("muted"))
-                                .child(if self.inspection.loading {
-                                    "Loading…"
-                                } else if self.session.is_none() {
-                                    "Start Java debugging to inspect values"
-                                } else if self.current_line.is_none() {
-                                    "Pause Java execution to inspect values"
-                                } else {
-                                    "No variables in this frame"
-                                }),
-                        )
-                    })
-                    .when_some(error, |s, error| {
-                        s.child(
-                            div()
-                                .p_3()
-                                .text_xs()
-                                .whitespace_normal()
-                                .text_color(self.theme.color("red"))
-                                .child(error),
-                        )
-                    }),
-            )
+                    .w_full(),
+                )
+            })
+            .when(native || empty, |container| {
+                container.child(
+                    div()
+                        .id("values-empty")
+                        .w_full()
+                        .min_w_0()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .when(native, |s| {
+                            s.child(
+                                div()
+                                    .p_4()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        self.icon("terminal")
+                                            .size(px(16.))
+                                            .text_color(self.theme.color("muted")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(self.theme.color("muted"))
+                                            .child("CPU registers are shown in Native Assembly"),
+                                    )
+                                    .child(self.control("bug", "Java", "java-launch", cx)),
+                            )
+                        })
+                        .when(!native && empty, |s| {
+                            s.child(
+                                div()
+                                    .p_6()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_color(self.theme.color("muted"))
+                                    .child(
+                                        self.icon("eye")
+                                            .size(px(22.))
+                                            .text_color(self.theme.color("muted")),
+                                    )
+                                    .child(div().text_xs().child(if self.inspection.loading {
+                                        "Loading…"
+                                    } else if self.session.is_none() {
+                                        "Start Java debugging to inspect values"
+                                    } else if self.current_line.is_none() {
+                                        "Pause Java execution to inspect values"
+                                    } else if self.inspector_tab == "Watch" {
+                                        "Add a watch expression below"
+                                    } else {
+                                        "No variables in this frame"
+                                    }))
+                                    .when(self.session.is_none(), |s| {
+                                        s.child(self.control(
+                                            "play",
+                                            "Launch Java",
+                                            "java-launch",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                        }),
+                )
+            })
+            .when_some(error, |s, error| {
+                s.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(self.theme.color("subtle_border"))
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(self.theme.color("red"))
+                        .child(error),
+                )
+            })
             .when(self.inspector_tab == "Watch" && !native, |s| {
                 s.child(
                     div()
@@ -474,7 +525,7 @@ impl Debugger {
                         .items_center()
                         .gap_1()
                         .border_t_1()
-                        .border_color(self.theme.color("lighter_background"))
+                        .border_color(self.theme.color("subtle_border"))
                         .child(div().flex_1().min_w_0().child(self.fields[4].clone()))
                         .child(self.control("plus", "", "watch", cx)),
                 )

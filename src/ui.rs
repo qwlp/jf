@@ -60,13 +60,29 @@ impl Debugger {
                     .when(self.breakpoints.is_empty(), |s| {
                         s.child(
                             div()
-                                .p_4()
+                                .p_6()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_2()
                                 .text_color(self.theme.color("muted"))
-                                .child("Click beside a source line to add a breakpoint."),
+                                .child(
+                                    self.icon("breakpoint")
+                                        .size(px(22.))
+                                        .text_color(self.theme.color("muted")),
+                                )
+                                .child(div().text_xs().child("No breakpoints set"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .opacity(0.75)
+                                        .child("Click a line gutter in Source to add one."),
+                                ),
                         )
                     })
                     .children(self.breakpoints.iter().enumerate().map(|(i, bp)| {
                         let remove = bp.clone();
+                        let jump = bp.clone();
                         div()
                             .id(("breakpoint-entry", i))
                             .h(px(27.))
@@ -74,14 +90,38 @@ impl Debugger {
                             .items_center()
                             .px_3()
                             .gap_2()
+                            .cursor_pointer()
                             .hover(|s| s.bg(self.theme.color("lighter_background")))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some((class, line_str)) = jump.rsplit_once(':') {
+                                    if let Ok(line) = line_str.parse::<usize>() {
+                                        let outer = class.split('$').next().unwrap_or(class);
+                                        if outer != s.source_class {
+                                            let path = std::path::Path::new(&s.source_root)
+                                                .join(format!("{}.java", outer.replace('.', "/")));
+                                            if let Ok(source) = std::fs::read_to_string(&path) {
+                                                s.open_or_activate_buffer(
+                                                    path.to_string_lossy().into_owned(),
+                                                    outer.into(),
+                                                    source,
+                                                    true,
+                                                );
+                                                s.sync_target_for_active_source(false, cx);
+                                            }
+                                        }
+                                        s.layout.activate(dock::Tab::Source);
+                                        s.jump_to_source_line(line);
+                                        cx.notify();
+                                    }
+                                }
+                            }))
                             .child(
                                 div()
                                     .size(px(7.))
                                     .rounded_full()
                                     .bg(self.theme.color(self.source_breakpoint_status(bp).1)),
                             )
-                            .child(div().flex_1().child(bp.clone()))
+                            .child(div().flex_1().min_w_0().truncate().child(bp.clone()))
                             .child(
                                 div()
                                     .text_xs()
@@ -105,6 +145,7 @@ impl Debugger {
                                                 s.breakpoints.iter().cloned().collect(),
                                             ));
                                         }
+                                        cx.stop_propagation();
                                         cx.notify();
                                     })),
                             )
@@ -139,6 +180,11 @@ impl Debugger {
                 let marker_available = this.current_location.as_ref().is_none_or(|loc| {
                     loc.class.split('$').next() == Some(this.source_class.as_str())
                 });
+                let has_breakpoints = source_mode && !this.breakpoints.is_empty();
+                let active_search_line = this
+                    .search_open
+                    .then(|| this.search_matches.get(this.search_cursor).copied())
+                    .flatten();
                 range
                     .map(|i| {
                         let line = if source_mode {
@@ -147,10 +193,21 @@ impl Debugger {
                             this.bytecode_lines[i].clone()
                         };
                         let n = i + 1;
-                        let bp = format!("{}:{n}", this.source_class);
-                        let enabled = source_mode && this.breakpoints.contains(&bp);
+                        let bp_key = has_breakpoints.then(|| format!("{}:{n}", this.source_class));
+                        let enabled = bp_key
+                            .as_ref()
+                            .is_some_and(|bp| this.breakpoints.contains(bp));
+                        let bp_color = if enabled {
+                            this.source_breakpoint_status(bp_key.as_ref().unwrap()).1
+                        } else {
+                            "lighter_background"
+                        };
                         let current =
                             source_mode && marker_available && this.current_line == Some(n);
+                        let is_search_hit = this.search_open
+                            && source_mode
+                            && this.search_matches.binary_search(&n).is_ok();
+                        let is_active_search = active_search_line == Some(n);
                         let marker_offset = this
                             .execution_motion
                             .as_ref()
@@ -166,6 +223,33 @@ impl Debugger {
                             && this.current_line.is_some()
                             && marker_offset > -this.code_row_height()
                             && marker_offset < this.code_row_height();
+                        let row_bg = if is_active_search {
+                            blend(
+                                this.theme.color("background"),
+                                this.theme.color("accent"),
+                                0.18,
+                            )
+                        } else if is_search_hit {
+                            blend(
+                                this.theme.color("background"),
+                                this.theme.color("accent"),
+                                0.08,
+                            )
+                        } else {
+                            blend(
+                                this.theme.color("background"),
+                                this.theme.color("accent"),
+                                trail * 0.09,
+                            )
+                        };
+                        let spans = if source_mode {
+                            this.source_highlights
+                                .get(i)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        };
                         let row = div()
                             .id(("line", n))
                             .relative()
@@ -174,11 +258,7 @@ impl Debugger {
                             .items_center()
                             .h(px(this.code_row_height()))
                             .min_w(px(this.editor_width))
-                            .bg(blend(
-                                this.theme.color("background"),
-                                this.theme.color("accent"),
-                                trail * 0.09,
-                            ))
+                            .bg(row_bg)
                             .when(animated_here, |s| {
                                 s.child(
                                     div()
@@ -203,16 +283,17 @@ impl Debugger {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(this.theme.color("selection")))
-                                    .child(div().size(px(9.)).rounded_full().bg(this.theme.color(
-                                        if enabled {
-                                            this.source_breakpoint_status(&bp).1
-                                        } else {
-                                            "lighter_background"
-                                        },
-                                    )))
+                                    .child(
+                                        div()
+                                            .size(px(if enabled { 9. } else { 7. }))
+                                            .rounded_full()
+                                            .opacity(if enabled { 1.0 } else { 0.35 })
+                                            .bg(this.theme.color(bp_color)),
+                                    )
                                     .on_click(cx.listener(move |s, _, window, cx| {
                                         window.focus(&s.focus);
                                         if source_mode {
+                                            s.sync_target_for_active_source(false, cx);
                                             s.toggle_breakpoint(n);
                                             cx.notify();
                                         }
@@ -253,14 +334,8 @@ impl Debugger {
                             .child(
                                 div()
                                     .pr_6()
-                                    .text_color(this.theme.color(
-                                        if line.trim_start().starts_with("//") {
-                                            "muted"
-                                        } else {
-                                            "foreground"
-                                        },
-                                    ))
-                                    .child(java_line(&line, &this.theme)),
+                                    .text_color(this.theme.color("foreground"))
+                                    .child(styled_source_line(line, spans, &this.theme)),
                             );
                         row.into_any_element()
                     })
@@ -275,8 +350,6 @@ impl Debugger {
             }),
         )
         .bg(self.theme.color("background"))
-        .border_1()
-        .border_color(self.theme.color("selection"))
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(self.editor_scroll.clone())
         .flex_1()

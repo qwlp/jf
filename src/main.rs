@@ -4,11 +4,13 @@ mod dock;
 mod dock_ui;
 mod example_targets;
 mod file_picker;
+mod fuzzy;
 mod inspection;
 mod jdk;
 use disasm::{Listing, Location};
 mod motion;
 mod native;
+mod quick_open;
 mod rad_chrome;
 mod zoom;
 use motion::Tween;
@@ -44,11 +46,41 @@ actions!(
         NativeLine,
         NativeReturn,
         NativeRunTo,
-        OpenFile
+        OpenFile,
+        QuickOpenFile,
+        CloseSourceTab,
+        NextSourceTab,
+        PrevSourceTab,
+        NavBack,
+        NavForward,
+        FindInFile,
+        FindNext,
+        FindPrev,
+        GoToLine,
+        ConsoleHistoryPrev,
+        ConsoleHistoryNext
     ]
 );
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchMode {
+    Auto,
+    Java,
+    Native,
+}
+#[derive(Clone)]
+pub(crate) struct SourceBuffer {
+    pub path: String,
+    pub class: String,
+    pub source: String,
+    pub lines: Vec<SharedString>,
+    pub highlights: Vec<Vec<(std::ops::Range<usize>, &'static str)>>,
+    pub scroll_y: f32,
+}
 struct Debugger {
     native: native::View,
+    native_motion: Option<Tween>,
+    native_scroll_motion: Option<Tween>,
+    launch_mode: LaunchMode,
     text_zoom: f32,
     tab_scrolls: BTreeMap<u64, ScrollHandle>,
     tab_headers: BTreeMap<u64, (Vec<dock::Tab>, dock::Tab, u32)>,
@@ -85,17 +117,36 @@ struct Debugger {
     sidebar_width: f32,
     path_open: bool,
     file_picker: Option<file_picker::Picker>,
+    quick_open: Option<quick_open::QuickOpen>,
+    open_files: Vec<SourceBuffer>,
+    active_file: usize,
+    nav_history: Vec<String>,
+    nav_index: usize,
+    file_tabs_scroll: ScrollHandle,
     selected_frame: usize,
     pause_generation: usize,
     console_open: bool,
+    console_scroll: ScrollHandle,
+    console_history: Vec<String>,
+    console_history_index: Option<usize>,
+    output_unread: bool,
+    search_open: bool,
+    search_input: Entity<TextInput>,
+    search_matches: Vec<usize>,
+    search_cursor: usize,
+    _search_subscription: Subscription,
+    goto_open: bool,
+    goto_input: Entity<TextInput>,
+    inspection_scroll: UniformListScrollHandle,
     step_started: Option<std::time::Instant>,
     source_lines: Vec<SharedString>,
+    source_highlights: Vec<Vec<(std::ops::Range<usize>, &'static str)>>,
     bytecode_lines: Vec<SharedString>,
     editor_scroll: UniformListScrollHandle,
-    hovered_control: Option<String>,
     focus: FocusHandle,
     theme: Theme,
     theme_checked: std::time::Instant,
+    theme_loading: bool,
     breakpoints: BTreeSet<String>,
     confirmed: BTreeSet<String>,
     source: String,
@@ -107,6 +158,7 @@ struct Debugger {
     fields: Vec<Entity<TextInput>>,
     session: Option<Session>,
     log: String,
+    log_lines: Vec<SharedString>,
     panels: BTreeMap<String, String>,
     tab: String,
     watches: Vec<String>,
@@ -143,44 +195,460 @@ impl Debugger {
         };
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                if this
+                let sleep_ms = this
                     .update(cx, |this, cx| {
                         let mut changed = this.poll();
                         changed |= this.advance_motion();
-                        if this.theme_checked.elapsed() > Duration::from_secs(1) {
-                            let theme = Theme::load(Some(&this.theme));
-                            if theme != this.theme {
-                                changed = true;
-                                this.theme = theme.clone();
-                                cx.set_global(theme);
-                                for f in &this.fields {
-                                    f.update(cx, |_, cx| cx.notify());
-                                }
-                            }
+                        if !this.theme_loading
+                            && this.theme_checked.elapsed() > Duration::from_secs(2)
+                        {
+                            this.theme_loading = true;
                             this.theme_checked = std::time::Instant::now();
+                            let prev = this.theme.clone();
+                            let bg = cx.background_executor().clone();
+                            cx.spawn(async move |this, cx| {
+                                let loaded = bg.spawn(async move { Theme::load(Some(&prev)) }).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.theme_loading = false;
+                                    if loaded != this.theme {
+                                        this.theme = loaded.clone();
+                                        cx.set_global(loaded);
+                                        for f in &this.fields {
+                                            f.update(cx, |_, cx| cx.notify());
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                         if changed {
                             cx.notify();
                         }
+                        if this.has_active_motion() {
+                            8
+                        } else if this.step_started.is_some() || this.native.pending_step {
+                            4
+                        } else if this.session.is_some()
+                            || this.native.session.is_some()
+                            || !this.pending_disasm.is_empty()
+                        {
+                            16
+                        } else {
+                            200
+                        }
                     })
-                    .is_err()
-                {
+                    .unwrap_or(0);
+                if sleep_ms == 0 {
                     break;
                 }
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
             }
         })
         .detach();
-        let mut debugger=Self { native: native::View::default(), text_zoom: 1., tab_scrolls: BTreeMap::new(), tab_headers: BTreeMap::new(), layout, layout_path, dragging_tab: false, focused_dock: 3, split_drag: None, disasm_width: 900., listing: Listing::default(), current_location: None, bytecode_row: None, bytecode_scroll: UniformListScrollHandle::new(), bytecode_motion: None, bytecode_scroll_motion: None, source_root: "examples".into(), disasm_fraction: 0.36, wanted_disasm_class: "Demo".into(), disasm_class: String::new(), disasm_classpath: "examples".into(), disasm_cache: BTreeMap::new(), pending_disasm: BTreeSet::new(), menu: None, right_top_fraction: 0.25, right_bottom_fraction: 0.25, editor_width: 900., focused_pane: "editor", execution_motion: None, scroll_motion: None, line_trail: None, value_changes: BTreeMap::new(), inspector_tab: "Watch".into(), bottom_tab: "Call Stack".into(), sidebar_width: 390., path_open: false, file_picker: None, selected_frame: 1, pause_generation: 0, console_open: true, step_started: None, source_lines: include_str!("../examples/Demo.java").lines().map(|l|l.replace('\t',"    ").into()).collect(), bytecode_lines: vec!["Click Disassemble to inspect JVM bytecode.".into()], editor_scroll: UniformListScrollHandle::new(), hovered_control: None, focus: cx.focus_handle(), theme: cx.global::<Theme>().clone(), theme_checked: std::time::Instant::now(), breakpoints: BTreeSet::new(), confirmed: BTreeSet::new(), source: include_str!("../examples/Demo.java").into(), source_class: "Demo".into(), source_path: "examples/Demo.java".into(), current_line: None, status: "Ready to debug".into(), setup: false, fields: ["examples", "examples", "Demo", "Demo:8", "counter", "help", "examples/Demo.java", "main"].into_iter().map(|s| cx.new(|cx| TextInput::new(s, cx))).collect(), session: None, log: "Welcome to jf. Launch a class compiled with javac -g, or attach to a JDWP address.\n".into(), panels: BTreeMap::new(), tab: "Source".into(), watches: vec![], inspection: inspection::State::default(), java_thread: "main".into(), java_stack: vec![], java_threads: vec![], extra_tx, extra_rx };
+        let initial_source = include_str!("../examples/Demo.java");
+        let (source_lines, source_highlights) = tokenize_java_source(initial_source);
+        let initial_buffer = SourceBuffer {
+            path: "examples/Demo.java".into(),
+            class: "Demo".into(),
+            source: initial_source.into(),
+            lines: source_lines.clone(),
+            highlights: source_highlights.clone(),
+            scroll_y: 0.,
+        };
+        let search_input = cx.new(|cx| TextInput::new("", cx).with_placeholder("Find in file…"));
+        let _search_subscription = cx.observe(&search_input, |s, _, cx| {
+            s.update_search_matches(cx);
+            cx.notify();
+        });
+        let goto_input = cx.new(|cx| TextInput::new("", cx).with_placeholder("Line number…"));
+        let initial_log = "Welcome to jf. Launch a class compiled with javac -g, or attach to a JDWP address.\n";
+        let mut debugger = Self {
+            native: native::View::default(),
+            native_motion: None,
+            native_scroll_motion: None,
+            launch_mode: LaunchMode::Auto,
+            text_zoom: 1.,
+            tab_scrolls: BTreeMap::new(),
+            tab_headers: BTreeMap::new(),
+            layout,
+            layout_path,
+            dragging_tab: false,
+            focused_dock: 3,
+            split_drag: None,
+            disasm_width: 900.,
+            listing: Listing::default(),
+            current_location: None,
+            bytecode_row: None,
+            bytecode_scroll: UniformListScrollHandle::new(),
+            bytecode_motion: None,
+            bytecode_scroll_motion: None,
+            source_root: "examples".into(),
+            disasm_fraction: 0.36,
+            wanted_disasm_class: "Demo".into(),
+            disasm_class: String::new(),
+            disasm_classpath: "examples".into(),
+            disasm_cache: BTreeMap::new(),
+            pending_disasm: BTreeSet::new(),
+            menu: None,
+            right_top_fraction: 0.25,
+            right_bottom_fraction: 0.25,
+            editor_width: 900.,
+            focused_pane: "editor",
+            execution_motion: None,
+            scroll_motion: None,
+            line_trail: None,
+            value_changes: BTreeMap::new(),
+            inspector_tab: "Watch".into(),
+            bottom_tab: "Call Stack".into(),
+            sidebar_width: 390.,
+            path_open: false,
+            file_picker: None,
+            quick_open: None,
+            open_files: vec![initial_buffer],
+            active_file: 0,
+            nav_history: vec!["examples/Demo.java".into()],
+            nav_index: 0,
+            file_tabs_scroll: ScrollHandle::new(),
+            selected_frame: 1,
+            pause_generation: 0,
+            console_open: true,
+            console_scroll: ScrollHandle::new(),
+            console_history: Vec::new(),
+            console_history_index: None,
+            output_unread: false,
+            search_open: false,
+            search_input,
+            search_matches: Vec::new(),
+            search_cursor: 0,
+            _search_subscription,
+            goto_open: false,
+            goto_input,
+            inspection_scroll: UniformListScrollHandle::new(),
+            step_started: None,
+            source_lines,
+            source_highlights,
+            bytecode_lines: vec!["Click Disassemble to inspect JVM bytecode.".into()],
+            editor_scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            theme: cx.global::<Theme>().clone(),
+            theme_checked: std::time::Instant::now(),
+            theme_loading: false,
+            breakpoints: BTreeSet::new(),
+            confirmed: BTreeSet::new(),
+            source: initial_source.into(),
+            source_class: "Demo".into(),
+            source_path: "examples/Demo.java".into(),
+            current_line: None,
+            status: "Ready to debug".into(),
+            setup: false,
+            fields: [
+                "examples",
+                "examples",
+                "Demo",
+                "Demo:8",
+                "counter",
+                "help",
+                "examples/Demo.java",
+                "main",
+            ]
+            .into_iter()
+            .map(|s| cx.new(|cx| TextInput::new(s, cx)))
+            .collect(),
+            session: None,
+            log: initial_log.into(),
+            log_lines: initial_log.lines().map(|l| SharedString::from(l.to_owned())).collect(),
+            panels: BTreeMap::new(),
+            tab: "Source".into(),
+            watches: vec![],
+            inspection: inspection::State::default(),
+            java_thread: "main".into(),
+            java_stack: vec![],
+            java_threads: vec![],
+            extra_tx,
+            extra_rx,
+        };
         if let Some(e) = layout_warning {
-            debugger
-                .log
-                .push_str(&format!("\nCannot restore layout: {e}\n"));
+            debugger.append_log(&format!("\nCannot restore layout: {e}\n"));
         }
         debugger.request_disassembly("Demo");
         debugger
+    }
+    fn save_active_scroll(&mut self) {
+        if let Some(buf) = self.open_files.get_mut(self.active_file) {
+            let handle = self.editor_scroll.0.borrow().base_handle.clone();
+            buf.scroll_y = f32::from(handle.offset().y);
+        }
+    }
+    fn restore_active_scroll(&self) {
+        if let Some(buf) = self.open_files.get(self.active_file) {
+            let handle = self.editor_scroll.0.borrow().base_handle.clone();
+            let mut offset = handle.offset();
+            offset.y = px(buf.scroll_y);
+            handle.set_offset(offset);
+        }
+    }
+    fn record_nav(&mut self, path: &str) {
+        if self.nav_history.get(self.nav_index).map(String::as_str) == Some(path) {
+            return;
+        }
+        if !self.nav_history.is_empty() && self.nav_index + 1 < self.nav_history.len() {
+            self.nav_history.truncate(self.nav_index + 1);
+        }
+        self.nav_history.push(path.to_owned());
+        if self.nav_history.len() > 64 {
+            self.nav_history.remove(0);
+        }
+        self.nav_index = self.nav_history.len().saturating_sub(1);
+    }
+    fn find_open_file(&self, path: &str) -> Option<usize> {
+        let target_canon = std::path::Path::new(path).canonicalize().ok();
+        self.open_files.iter().position(|b| {
+            b.path == path
+                || target_canon
+                    .as_ref()
+                    .is_some_and(|c| std::path::Path::new(&b.path).canonicalize().ok().as_ref() == Some(c))
+        })
+    }
+    pub(crate) fn open_or_activate_buffer(
+        &mut self,
+        path: String,
+        class: String,
+        source: String,
+        record_nav: bool,
+    ) {
+        self.save_active_scroll();
+        if let Some(idx) = self.find_open_file(&path) {
+            self.active_file = idx;
+            let (lines, highlights) = tokenize_java_source(&source);
+            let buf = &mut self.open_files[idx];
+            buf.path = path.clone();
+            buf.class = class.clone();
+            buf.source = source.clone();
+            buf.lines = lines.clone();
+            buf.highlights = highlights.clone();
+            self.source_path = path.clone();
+            self.source_class = class;
+            self.source = source;
+            self.source_lines = lines;
+            self.source_highlights = highlights;
+            self.search_matches.clear();
+            self.search_cursor = 0;
+            self.restore_active_scroll();
+        } else {
+            let (lines, highlights) = tokenize_java_source(&source);
+            self.open_files.push(SourceBuffer {
+                path: path.clone(),
+                class: class.clone(),
+                source: source.clone(),
+                lines: lines.clone(),
+                highlights: highlights.clone(),
+                scroll_y: 0.,
+            });
+            self.active_file = self.open_files.len() - 1;
+            self.source_path = path.clone();
+            self.source_class = class;
+            self.source = source;
+            self.source_lines = lines;
+            self.source_highlights = highlights;
+            self.search_matches.clear();
+            self.search_cursor = 0;
+            self.restore_active_scroll();
+        }
+        self.file_tabs_scroll.scroll_to_item(self.active_file);
+        if record_nav {
+            self.record_nav(&path);
+        }
+    }
+    pub(crate) fn sync_target_for_active_source(&mut self, clear_other_bps: bool, cx: &mut App) {
+        if self.session.is_some() || self.native.session.is_some() {
+            return;
+        }
+        match example_targets::for_source(std::path::Path::new(&self.source_path)) {
+            Ok(Some(target)) => {
+                let changed = self.value(2, cx) != target.main_class
+                    || self.value(0, cx) != target.classpath;
+                if !changed {
+                    return;
+                }
+                if clear_other_bps {
+                    let prefix = format!("{}:", target.main_class);
+                    self.breakpoints.retain(|bp| bp.starts_with(&prefix));
+                }
+                self.confirmed.clear();
+                self.watches.clear();
+                self.panels.clear();
+                self.inspection = inspection::State::default();
+                self.native = native::View::default();
+                for (index, value) in [
+                    (0, target.classpath.clone()),
+                    (1, target.source_path.clone()),
+                    (2, target.main_class.clone()),
+                    (7, target.native_method),
+                ] {
+                    self.fields[index] = cx.new(|cx| TextInput::new(&value, cx));
+                }
+                self.source_root = target.source_path;
+                self.disasm_classpath = target.classpath;
+                self.disasm_cache.clear();
+                self.pending_disasm.clear();
+                self.disasm_class.clear();
+                self.listing = Listing::default();
+                self.current_line = None;
+                self.current_location = None;
+                self.bytecode_row = None;
+                self.request_disassembly(&target.main_class);
+                self.status = format!("{} · ready", target.main_class);
+            }
+            Ok(None) => {}
+            Err(error) => self.status = error,
+        }
+    }
+    pub(crate) fn switch_source_tab(&mut self, index: usize, record_nav: bool, cx: &mut App) {
+        if index >= self.open_files.len() || index == self.active_file {
+            return;
+        }
+        self.save_active_scroll();
+        self.active_file = index;
+        let buf = self.open_files[index].clone();
+        self.source_path = buf.path.clone();
+        self.source_class = buf.class;
+        self.source = buf.source;
+        self.source_lines = buf.lines;
+        self.source_highlights = buf.highlights;
+        self.search_matches.clear();
+        self.search_cursor = 0;
+        self.scroll_motion = None;
+        self.execution_motion = None;
+        self.restore_active_scroll();
+        self.file_tabs_scroll.scroll_to_item(self.active_file);
+        if record_nav {
+            self.record_nav(&buf.path);
+        }
+        self.sync_target_for_active_source(false, cx);
+    }
+    pub(crate) fn close_source_tab(&mut self, index: usize, cx: &mut App) {
+        if self.open_files.len() <= 1 || index >= self.open_files.len() {
+            return;
+        }
+        self.save_active_scroll();
+        self.open_files.remove(index);
+        if self.active_file >= self.open_files.len() {
+            self.active_file = self.open_files.len() - 1;
+        } else if index < self.active_file {
+            self.active_file -= 1;
+        }
+        let buf = self.open_files[self.active_file].clone();
+        self.source_path = buf.path;
+        self.source_class = buf.class;
+        self.source = buf.source;
+        self.source_lines = buf.lines;
+        self.source_highlights = buf.highlights;
+        self.search_matches.clear();
+        self.search_cursor = 0;
+        self.scroll_motion = None;
+        self.restore_active_scroll();
+        self.sync_target_for_active_source(false, cx);
+    }
+    pub(crate) fn nav_back(&mut self, cx: &mut App) {
+        if self.nav_index == 0 || self.nav_history.is_empty() {
+            return;
+        }
+        self.nav_index -= 1;
+        let path = self.nav_history[self.nav_index].clone();
+        self.navigate_to_history_path(&path, cx);
+    }
+    pub(crate) fn nav_forward(&mut self, cx: &mut App) {
+        if self.nav_index + 1 >= self.nav_history.len() {
+            return;
+        }
+        self.nav_index += 1;
+        let path = self.nav_history[self.nav_index].clone();
+        self.navigate_to_history_path(&path, cx);
+    }
+    fn navigate_to_history_path(&mut self, path: &str, cx: &mut App) {
+        if let Some(idx) = self.find_open_file(path) {
+            self.switch_source_tab(idx, false, cx);
+        } else if let Ok(source) = std::fs::read_to_string(path) {
+            let class = source_class(path, &source);
+            self.open_or_activate_buffer(path.to_owned(), class, source, false);
+            self.sync_target_for_active_source(false, cx);
+        }
+    }
+    pub(crate) fn open_source_path(&mut self, path: &str, cx: &mut App) {
+        self.fields[6] = cx.new(|cx| TextInput::new(path, cx));
+        self.open_source(cx);
+    }
+    pub(crate) fn append_log(&mut self, text: &str) {
+        self.log.push_str(text);
+        if self.log.len() > 200_000 {
+            let mut offset = self.log.len() - 150_000;
+            while !self.log.is_char_boundary(offset) {
+                offset += 1;
+            }
+            self.log.drain(..offset);
+        }
+        self.log_lines = self
+            .log
+            .lines()
+            .rev()
+            .take(200)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|l| SharedString::from(l.to_owned()))
+            .collect();
+        self.console_scroll.scroll_to_bottom();
+    }
+    pub(crate) fn effective_launch_is_java(&self) -> bool {
+        match self.launch_mode {
+            LaunchMode::Java => true,
+            LaunchMode::Native => false,
+            LaunchMode::Auto => self.session.is_some() || !self.breakpoints.is_empty(),
+        }
+    }
+    pub(crate) fn update_search_matches(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).content.to_lowercase();
+        self.search_matches.clear();
+        self.search_cursor = 0;
+        if query.is_empty() {
+            return;
+        }
+        for (i, line) in self.source_lines.iter().enumerate() {
+            if line.to_lowercase().contains(&query) {
+                self.search_matches.push(i + 1);
+            }
+        }
+        if let Some(&line) = self.search_matches.first() {
+            self.jump_to_source_line(line);
+        }
+    }
+    pub(crate) fn jump_to_source_line(&mut self, line: usize) {
+        if self.source_lines.is_empty() {
+            return;
+        }
+        let line = line.clamp(1, self.source_lines.len());
+        self.scroll_motion = None;
+        self.editor_scroll
+            .scroll_to_item(line.saturating_sub(1), ScrollStrategy::Center);
+    }
+    pub(crate) fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        if forward {
+            self.search_cursor = (self.search_cursor + 1) % self.search_matches.len();
+        } else {
+            self.search_cursor = if self.search_cursor == 0 {
+                self.search_matches.len() - 1
+            } else {
+                self.search_cursor - 1
+            };
+        }
+        let line = self.search_matches[self.search_cursor];
+        self.jump_to_source_line(line);
     }
     fn value(&self, i: usize, cx: &App) -> String {
         self.fields[i].read(cx).content.to_string()
@@ -191,10 +659,10 @@ impl Debugger {
             self.inspection.invalidate();
         }
         if let Some(s) = &self.session {
-            self.log.push_str(&format!("\n› {cmd}\n"));
             s.send(cmd);
+            self.append_log(&format!("\n› {cmd}\n"));
         } else {
-            self.log.push_str("\nStart a session first.\n");
+            self.append_log("\nStart a session first.\n");
         }
     }
     fn inspect(&self, cmd: &str) {
@@ -255,12 +723,12 @@ impl Debugger {
             if r.command == "@state" {
                 match serde_json::from_str::<backend::State>(&r.text) {
                     Ok(state) => self.apply_java_state(state),
-                    Err(error) => self.log.push_str(&format!("Invalid JDI state: {error}\n")),
+                    Err(error) => self.append_log(&format!("Invalid JDI state: {error}\n")),
                 }
                 continue;
             }
             if r.command == "stream" {
-                self.log.push_str(&r.text);
+                self.append_log(&r.text);
                 continue;
             }
             if let Some(tag) = r.command.strip_prefix("javap:") {
@@ -285,7 +753,7 @@ impl Debugger {
                 continue;
             }
             if !r.text.is_empty() {
-                self.log.push_str(&format!("{}\n", r.text));
+                self.append_log(&format!("{}\n", r.text));
             }
             self.panels.insert(r.command.clone(), r.text.clone());
             if r.command == "exit" {
@@ -295,13 +763,6 @@ impl Debugger {
                     self.status = "Session ended".into();
                 }
             }
-        }
-        if self.log.len() > 200_000 {
-            let mut offset = self.log.len() - 150_000;
-            while !self.log.is_char_boundary(offset) {
-                offset += 1;
-            }
-            self.log.drain(..offset);
         }
         changed
     }
@@ -346,11 +807,13 @@ impl Debugger {
             }
             "error" => {
                 self.step_started = None;
+                self.output_unread = true;
                 self.status = "Debugger reported an error · see Console".into();
             }
             "exited" => {
                 self.inspection.invalidate();
                 self.session = None;
+                self.confirmed.clear();
                 self.status = "Application finished".into();
                 self.current_line = None;
                 self.current_location = None;
@@ -410,10 +873,12 @@ impl Debugger {
                 if !attach {
                     self.send("run");
                 }
-                self.log
-                    .push_str("\nDebugger connected. Starting target…\n");
+                self.append_log("\nDebugger connected. Starting target…\n");
             }
-            Err(e) => self.log.push_str(&format!("\n{e}\n")),
+            Err(e) => {
+                self.output_unread = true;
+                self.append_log(&format!("\n{e}\n"));
+            }
         }
     }
     fn source_breakpoint_status(&self, breakpoint: &str) -> (&'static str, &'static str) {
@@ -466,60 +931,20 @@ impl Debugger {
         match std::fs::read_to_string(&path) {
             Ok(source) => {
                 self.reset_motion();
-                self.source_class = source_class(&path, &source);
-                self.source_lines = source
-                    .lines()
-                    .map(|l| l.replace('\t', "    ").into())
-                    .collect();
-                self.source = source;
-                self.source_path = path;
+                let class = source_class(&path, &source);
+                self.open_or_activate_buffer(path, class, source, true);
                 self.tab = "Source".into();
-                self.status = "Source loaded · click the gutter to toggle breakpoints".into();
-                match example_targets::for_source(std::path::Path::new(&self.source_path)) {
-                    Ok(Some(target)) if self.session.is_none() && self.native.session.is_none() => {
-                        let changed = self.value(2, cx) != target.main_class
-                            || self.value(0, cx) != target.classpath;
-                        if changed {
-                            self.breakpoints.clear();
-                            self.confirmed.clear();
-                            self.watches.clear();
-                            self.panels.clear();
-                            self.inspection = inspection::State::default();
-                            self.native = native::View::default();
-                        }
-                        for (index, value) in [
-                            (0, target.classpath.clone()),
-                            (1, target.source_path.clone()),
-                            (2, target.main_class.clone()),
-                            (7, target.native_method),
-                        ] {
-                            self.fields[index] = cx.new(|cx| TextInput::new(&value, cx));
-                        }
-                        self.source_root = target.source_path;
-                        self.disasm_classpath = target.classpath;
-                        self.disasm_cache.clear();
-                        self.pending_disasm.clear();
-                        self.disasm_class.clear();
-                        self.listing = Listing::default();
-                        self.current_line = None;
-                        self.current_location = None;
-                        self.bytecode_row = None;
-                        self.request_disassembly(&target.main_class);
-                        self.status = format!("{} · ready", target.main_class);
-                    }
-                    Ok(_) => {
-                        self.status = format!("Source loaded · target: {}", self.value(2, cx));
-                    }
-                    Err(error) => self.status = error,
-                }
+                self.status = format!("Source loaded · target: {}", self.value(2, cx));
+                self.sync_target_for_active_source(true, cx);
             }
             Err(e) => {
                 self.status = format!("Cannot open source: {e}");
             }
         }
     }
-    fn launch_default(&mut self, cx: &App) {
-        if self.session.is_some() || !self.breakpoints.is_empty() {
+    fn launch_default(&mut self, cx: &mut App) {
+        self.sync_target_for_active_source(false, cx);
+        if self.effective_launch_is_java() {
             self.launch(false, cx);
         } else {
             self.launch_native(cx);
@@ -530,8 +955,25 @@ impl Debugger {
             return;
         }
         match action {
+            "mode-java" => {
+                self.launch_mode = LaunchMode::Java;
+                self.status = "Launch mode: Java (JDI)".into();
+            }
+            "mode-native" => {
+                self.launch_mode = LaunchMode::Native;
+                self.status = "Launch mode: Native JIT".into();
+            }
+            "clear-console" => {
+                self.log.clear();
+                self.log_lines.clear();
+                self.output_unread = false;
+            }
             "launch" => self.launch_default(cx),
-            "native-launch" => self.launch_native(cx),
+            "native-launch" => {
+                self.sync_target_for_active_source(false, cx);
+                self.launch_mode = LaunchMode::Native;
+                self.launch_native(cx);
+            }
             "native-follow" => {
                 self.native.follow = !self.native.follow;
                 let row_height = self.code_row_height();
@@ -545,7 +987,11 @@ impl Debugger {
                 self.persist_layout();
             }
 
-            "java-launch" => self.launch(false, cx),
+            "java-launch" => {
+                self.sync_target_for_active_source(false, cx);
+                self.launch_mode = LaunchMode::Java;
+                self.launch(false, cx);
+            }
             "attach" => self.launch(true, cx),
             "end" => {
                 self.inspection.invalidate();
@@ -602,7 +1048,18 @@ impl Debugger {
             }
             "refresh" => self.refresh(),
             "send" => {
-                self.send(&self.value(5, cx));
+                let cmd = self.value(5, cx);
+                let trimmed = cmd.trim().to_string();
+                if !trimmed.is_empty() {
+                    if self.console_history.last() != Some(&trimmed) {
+                        self.console_history.push(trimmed.clone());
+                        if self.console_history.len() > 100 {
+                            self.console_history.remove(0);
+                        }
+                    }
+                    self.console_history_index = None;
+                    self.send(&trimmed);
+                }
             }
             "watch" => {
                 let w = self.value(4, cx);
@@ -701,9 +1158,6 @@ impl Debugger {
                     ]
                     .contains(&action)
         };
-        let hovered = self.hovered_control.as_deref() == Some(action) && !disabled;
-        let hover_action = action.to_owned();
-        let animation = SharedString::from(format!("hover-{action}-{hovered}"));
         let icon_role = match action {
             "cont" => "green",
             "launch" if self.session.is_some() => "blue",
@@ -711,38 +1165,29 @@ impl Debugger {
             "end" => "red",
             _ => "foreground",
         };
-        let base = self.theme.color("dark_background");
-        let hover = self.theme.color("selection");
-        let (from, to) = if hovered {
-            (base, hover)
+        let rest_bg = self.theme.color(if action == "launch" {
+            "lighter_background"
         } else {
-            (hover, base)
-        };
+            "dark_background"
+        });
+        let hover_bg = self.theme.color("selection");
+        let active_bg = self.theme.color("muted");
         let action = action.to_owned();
         div()
             .id(SharedString::from(format!("control-{action}")))
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .px_2()
-            .h(px(27.))
-            .rounded_full()
+            .h(px(26.))
+            .rounded(px(5.))
             .cursor_pointer()
-            .bg(self.theme.color(if action == "launch" {
-                "selection"
-            } else {
-                "lighter_background"
-            }))
-            .when(disabled, |s| s.opacity(0.35).cursor(CursorStyle::Arrow))
-            .on_hover(cx.listener(move |s, hovered, _, cx| {
-                if *hovered {
-                    s.hovered_control = Some(hover_action.clone());
-                } else if s.hovered_control.as_deref() == Some(&hover_action) {
-                    s.hovered_control = None;
-                }
-                cx.notify();
-            }))
-            .active(|s| s.bg(self.theme.color("muted")))
+            .bg(rest_bg)
+            .when(!disabled, |s| {
+                s.hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+            })
+            .when(disabled, |s| s.opacity(0.32).cursor(CursorStyle::Arrow))
             .tooltip(move |_, cx| {
                 cx.new(|_| Tip {
                     label: tip.clone(),
@@ -750,26 +1195,18 @@ impl Debugger {
                 })
                 .into()
             })
-            .child(self.icon(name).text_color(self.theme.color(icon_role)))
-            .when(!label.is_empty(), |s| s.child(label.to_owned()))
+            .child(
+                self.icon(name)
+                    .size(px(15.))
+                    .text_color(self.theme.color(icon_role)),
+            )
+            .when(!label.is_empty(), |s| s.text_xs().child(label.to_owned()))
             .on_click(cx.listener(move |s, _, _, cx| {
                 if !disabled {
                     s.act(&action, cx);
                     cx.notify();
                 }
             }))
-            .with_animation(
-                animation,
-                Animation::new(Duration::from_millis(110)),
-                move |s, d| {
-                    s.bg(Rgba {
-                        r: from.r + (to.r - from.r) * d,
-                        g: from.g + (to.g - from.g) * d,
-                        b: from.b + (to.b - from.b) * d,
-                        a: 1.0,
-                    })
-                },
-            )
     }
     fn icon(&self, name: &str) -> Svg {
         icons::icon(name).text_color(self.theme.color("foreground"))
@@ -819,90 +1256,195 @@ fn blend(a: Rgba, b: Rgba, t: f32) -> Rgba {
         a: a.a + (b.a - a.a) * t,
     }
 }
-fn java_line(line: &str, theme: &Theme) -> StyledText {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < line.len() {
-        let start = i;
-        let c = line[i..].chars().next().unwrap();
-        i += c.len_utf8();
-        let role = if line[start..].starts_with("//") {
-            i = line.len();
-            Some("muted")
-        } else if c == '"' || c == '\'' {
-            let quote = c;
-            let mut escaped = false;
-            while i < line.len() {
-                let next = line[i..].chars().next().unwrap();
-                i += next.len_utf8();
-                if next == quote && !escaped {
-                    break;
-                }
-                if next == '\\' {
-                    escaped = !escaped;
+fn is_java_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "false"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "null"
+            | "package"
+            | "permits"
+            | "private"
+            | "protected"
+            | "public"
+            | "record"
+            | "return"
+            | "sealed"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "true"
+            | "try"
+            | "var"
+            | "void"
+            | "volatile"
+            | "while"
+            | "yield"
+    )
+}
+
+fn tokenize_java_source(
+    source: &str,
+) -> (
+    Vec<SharedString>,
+    Vec<Vec<(std::ops::Range<usize>, &'static str)>>,
+) {
+    let mut lines = Vec::new();
+    let mut highlights = Vec::new();
+    let mut in_block_comment = false;
+
+    for raw in source.lines() {
+        let line = raw.replace('\t', "    ");
+        let bytes = line.as_bytes();
+        let mut spans = Vec::new();
+        let mut i = 0;
+
+        while i < line.len() {
+            if in_block_comment {
+                let start = i;
+                if let Some(end_rel) = line[i..].find("*/") {
+                    i += end_rel + 2;
+                    in_block_comment = false;
                 } else {
-                    escaped = false;
+                    i = line.len();
                 }
+                spans.push((start..i, "muted"));
+                continue;
             }
-            Some("green")
-        } else if c.is_ascii_alphabetic() || c == '_' {
-            while i < line.len()
-                && (line.as_bytes()[i].is_ascii_alphanumeric() || line.as_bytes()[i] == b'_')
-            {
-                i += 1;
+
+            let start = i;
+            if line[start..].starts_with("//") {
+                i = line.len();
+                spans.push((start..i, "muted"));
+                continue;
             }
-            if [
-                "public",
-                "private",
-                "protected",
-                "class",
-                "static",
-                "void",
-                "int",
-                "long",
-                "boolean",
-                "return",
-                "for",
-                "while",
-                "if",
-                "else",
-                "new",
-                "throws",
-                "throw",
-                "try",
-                "catch",
-                "package",
-                "import",
-                "final",
-                "null",
-                "true",
-                "false",
-            ]
-            .contains(&&line[start..i])
-            {
-                Some("magenta")
+            if line[start..].starts_with("/*") {
+                i += 2;
+                if let Some(end_rel) = line[i..].find("*/") {
+                    i += end_rel + 2;
+                } else {
+                    i = line.len();
+                    in_block_comment = true;
+                }
+                spans.push((start..i, "muted"));
+                continue;
+            }
+
+            let c = line[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            let role = if c == '"' || c == '\'' {
+                let quote = c;
+                let mut escaped = false;
+                while i < line.len() {
+                    let next = line[i..].chars().next().unwrap();
+                    i += next.len_utf8();
+                    if next == quote && !escaped {
+                        break;
+                    }
+                    escaped = next == '\\' && !escaped;
+                }
+                Some("green")
+            } else if c == '@' && i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                Some("accent")
+            } else if c.is_ascii_alphabetic() || c == '_' {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                if is_java_keyword(word) {
+                    Some("magenta")
+                } else if c.is_ascii_uppercase()
+                    && word.chars().any(|ch| ch.is_ascii_lowercase())
+                {
+                    Some("blue")
+                } else {
+                    None
+                }
+            } else if c.is_ascii_digit() {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_hexdigit()
+                        || matches!(
+                            bytes[i],
+                            b'x' | b'X' | b'_' | b'.' | b'l' | b'L' | b'f' | b'F' | b'd' | b'D'
+                        ))
+                {
+                    i += 1;
+                }
+                Some("orange")
             } else {
                 None
+            };
+            if let Some(role) = role {
+                spans.push((start..i, role));
             }
-        } else if c.is_ascii_digit() {
-            while i < line.len() && line.as_bytes()[i].is_ascii_digit() {
-                i += 1;
-            }
-            Some("orange")
-        } else {
-            None
-        };
-        if let Some(role) = role {
-            spans.push((
-                start..i,
+        }
+        lines.push(SharedString::from(line));
+        highlights.push(spans);
+    }
+    (lines, highlights)
+}
+
+fn styled_source_line(
+    line: SharedString,
+    spans: &[(std::ops::Range<usize>, &'static str)],
+    theme: &Theme,
+) -> StyledText {
+    if spans.is_empty() {
+        return StyledText::new(line);
+    }
+    let styled = spans
+        .iter()
+        .map(|(range, role)| {
+            (
+                range.clone(),
                 HighlightStyle {
                     color: Some(theme.color(role).into()),
                     ..Default::default()
                 },
-            ));
-        }
-    }
-    StyledText::new(line.to_owned()).with_highlights(spans)
+            )
+        })
+        .collect::<Vec<_>>();
+    StyledText::new(line).with_highlights(styled)
 }
 struct Tip {
     label: String,
@@ -932,6 +1474,18 @@ fn main() {
             zoom::bindings(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-o", OpenFile, None),
+                KeyBinding::new("ctrl-p", QuickOpenFile, None),
+                KeyBinding::new("ctrl-w", CloseSourceTab, None),
+                KeyBinding::new("ctrl-tab", NextSourceTab, None),
+                KeyBinding::new("ctrl-shift-tab", PrevSourceTab, None),
+                KeyBinding::new("alt-left", NavBack, None),
+                KeyBinding::new("alt-right", NavForward, None),
+                KeyBinding::new("ctrl-f", FindInFile, None),
+                KeyBinding::new("f3", FindNext, None),
+                KeyBinding::new("shift-f3", FindPrev, None),
+                KeyBinding::new("ctrl-g", GoToLine, None),
+                KeyBinding::new("up", ConsoleHistoryPrev, None),
+                KeyBinding::new("down", ConsoleHistoryNext, None),
                 KeyBinding::new("f5", Continue, None),
                 KeyBinding::new("f10", StepOver, None),
                 KeyBinding::new("f11", StepInto, None),
