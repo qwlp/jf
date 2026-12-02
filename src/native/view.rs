@@ -137,9 +137,17 @@ impl View {
 
 impl Debugger {
     pub(crate) fn launch_native(&mut self, cx: &App) {
+        let classpath = self.value(0, cx);
+        let source_path = self.value(1, cx);
+        let main_class = self.value(2, cx);
+        let program_args = crate::session_state::split_program_args(&self.value(8, cx));
+        let method = self.value(7, cx);
+        self.persist_session(cx);
+        if !self.compile_target_if_needed(&classpath, &source_path, &main_class, 24) {
+            return;
+        }
         self.session = None;
         self.inspection.invalidate();
-        let method = self.value(7, cx);
         self.native = View::default();
         self.reset_motion();
         self.current_line = None;
@@ -148,18 +156,19 @@ impl Debugger {
         self.step_started = None;
         self.panels.clear();
         self.confirmed.clear();
-        self.source_root = self.value(1, cx);
-        self.disasm_classpath = self.value(0, cx);
+        self.source_root = source_path;
+        self.disasm_classpath = classpath.clone();
         self.disasm_cache.clear();
         self.pending_disasm.clear();
         self.disasm_class.clear();
         self.native.message = "Starting native JIT session…".into();
         self.status = self.native.message.clone();
         self.native.session = Some(NativeSession::start_options(
-            self.value(0, cx),
-            self.value(2, cx),
+            classpath,
+            main_class,
             self.breakpoints.iter().cloned().collect(),
             method,
+            program_args,
         ));
         self.layout.activate(dock::Tab::NativeAssembly);
         self.persist_layout();

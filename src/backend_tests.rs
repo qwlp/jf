@@ -255,3 +255,99 @@ fn jdi_target_output_cannot_impersonate_control_and_drop_terminates_owned_vm() {
         "Launched JVM survived session shutdown"
     );
 }
+
+#[test]
+fn jdi_passes_program_arguments_to_target() {
+    let fixture = Fixture::new(
+        "ArgsProbe",
+        "public class ArgsProbe {\n public static void main(String[] args) {\n System.out.println(\"ARGS=\" + String.join(\"|\", args));\n }\n}\n",
+    );
+    let cp = fixture.0.to_string_lossy().into_owned();
+    let args = vec!["hello".to_string(), "two words".to_string(), "--flag".to_string()];
+    let session = Session::start_with_args(&cp, &cp, "ArgsProbe", false, &args).unwrap();
+    state(&session, "ready");
+    session.send("run");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut output = String::new();
+    let mut exited = false;
+    while !exited {
+        let reply = session
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if reply.command == "stream" {
+            output.push_str(&reply.text);
+        }
+        if reply.command == "@state" {
+            let event: State = serde_json::from_str(&reply.text).unwrap();
+            if event.kind == "exited" {
+                exited = true;
+            }
+        }
+    }
+    assert!(
+        output.contains("ARGS=hello|two words|--flag"),
+        "Program arguments were not delivered to target: {output}"
+    );
+}
+
+#[test]
+fn jdi_step_out_of_loop_and_run_to_line() {
+    let fixture = Fixture::new(
+        "LoopProbe",
+        "public class LoopProbe {\n\
+         \tpublic static void main(String[] args) {\n\
+         \t\tint sum = 0;\n\
+         \t\tfor (int i = 0; i < 1000; i++) {\n\
+         \t\t\tsum += i;\n\
+         \t\t}\n\
+         \t\tint afterFirst = sum;\n\
+         \t\tint nested = 0;\n\
+         \t\tfor (int r = 0; r < 5; r++) {\n\
+         \t\t\tfor (int c = 0; c < 10; c++) {\n\
+         \t\t\t\tnested += 1;\n\
+         \t\t\t}\n\
+         \t\t\tnested += 100;\n\
+         \t\t}\n\
+         \t\tint done = afterFirst + nested;\n\
+         \t\tSystem.out.println(done);\n\
+         \t}\n\
+         }\n",
+    );
+    let session = fixture.start("LoopProbe");
+    state(&session, "ready");
+    command(&session, "stop at LoopProbe:5");
+    session.send("run");
+    let hit = state(&session, "paused");
+    assert_eq!(hit.location.unwrap().line, 5);
+    // Clear permanent breakpoint so step out-loop doesn't re-hit line 5 on iteration 2.
+    command(&session, "clear LoopProbe:5");
+
+    // Step out of the 1000-iteration loop in one shot -> lands on line 7.
+    session.send("step out-loop");
+    let after_loop = state(&session, "paused");
+    assert_eq!(after_loop.location.unwrap().line, 7);
+    let locals = command(&session, "locals");
+    assert!(locals.contains("sum = 499500"), "Unexpected locals: {locals}");
+
+    // Run to line 11 (inside inner nested loop).
+    session.send("until LoopProbe:11");
+    let in_nested = state(&session, "paused");
+    assert_eq!(in_nested.location.unwrap().line, 11);
+    assert!(
+        in_nested.breakpoints.is_empty(),
+        "Temporary until breakpoint leaked into permanent breakpoints"
+    );
+
+    // Step out of inner loop -> lands on line 13 (still inside outer loop).
+    session.send("step out-loop");
+    let after_inner = state(&session, "paused");
+    assert_eq!(after_inner.location.unwrap().line, 13);
+
+    // Step out of outer loop -> lands on line 15 (after both loops).
+    session.send("step out-loop");
+    let after_outer = state(&session, "paused");
+    assert_eq!(after_outer.location.unwrap().line, 15);
+    let locals = command(&session, "locals");
+    assert!(locals.contains("nested = 550"), "Unexpected locals: {locals}");
+}

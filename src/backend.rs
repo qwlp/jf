@@ -49,11 +49,21 @@ pub struct Session {
     _inspector_agent: crate::inspection::transport::Agent,
 }
 impl Session {
+    #[cfg(test)]
     pub fn start(
+        classpath: &str,
+        sourcepath: &str,
+        target: &str,
+        attach: bool,
+    ) -> Result<Self, String> {
+        Self::start_with_args(classpath, sourcepath, target, attach, &[])
+    }
+    pub fn start_with_args(
         classpath: &str,
         _sourcepath: &str,
         target: &str,
         attach: bool,
+        program_args: &[String],
     ) -> Result<Self, String> {
         let jdk = crate::jdk::select(classpath, target, 17)?;
         let agent = crate::inspection::transport::Agent::build(&jdk)?;
@@ -66,6 +76,7 @@ impl Session {
             .arg(classpath)
             .arg(target)
             .arg(attach.to_string())
+            .args(program_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -12,6 +12,7 @@ import java.util.*;
 public final class JfDebugger {
     private final JfInspector inspector = new JfInspector();
     private final Map<String, List<BreakpointRequest>> breakpoints = new LinkedHashMap<>();
+    private final List<BreakpointRequest> temporaryBreakpoints = new ArrayList<>();
     private final Set<String> watchedClasses = new HashSet<>();
     private final Map<String, ExceptionRequest> exceptions = new LinkedHashMap<>();
     private VirtualMachine vm;
@@ -23,9 +24,14 @@ public final class JfDebugger {
     private boolean attached;
     private String active = "run";
     private final String classpath, target;
+    private final List<String> programArgs;
     private static final Object OUTPUT = new Object();
 
-    private JfDebugger(String classpath, String target) { this.classpath = classpath; this.target = target; }
+    private JfDebugger(String classpath, String target, List<String> programArgs) {
+        this.classpath = classpath;
+        this.target = target;
+        this.programArgs = programArgs;
+    }
     private static void emit(String command, String text, Object state, boolean complete) {
         synchronized (OUTPUT) {
             System.out.println(JfInspector.json(JfInspector.obj("command", command, "text", text,
@@ -34,7 +40,8 @@ public final class JfDebugger {
         }
     }
     public static void main(String[] args) throws Exception {
-        JfDebugger debugger = new JfDebugger(args[1], args[2]);
+        List<String> programArgs = args.length > 4 ? Arrays.asList(args).subList(4, args.length) : List.of();
+        JfDebugger debugger = new JfDebugger(args[1], args[2], programArgs);
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(UnixDomainSocketAddress.of(args[0]));
             Thread inspection = new Thread(() -> {
@@ -84,9 +91,14 @@ public final class JfDebugger {
         args.get("timeout").setValue("10000");
         String address = connector.startListening(args);
         try {
-            process = new ProcessBuilder(System.getProperty("java.home") + "/bin/java",
-                "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=" + address,
-                "-cp", classpath, target).start();
+            List<String> command = new ArrayList<>();
+            command.add(System.getProperty("java.home") + "/bin/java");
+            command.add("-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=" + address);
+            command.add("-cp");
+            command.add(classpath);
+            command.add(target);
+            command.addAll(programArgs);
+            process = new ProcessBuilder(command).start();
             pump(process.getInputStream()); pump(process.getErrorStream());
             vm = connector.accept(args);
         } catch (Exception error) {
@@ -136,8 +148,7 @@ public final class JfDebugger {
                             if (exceptions.containsKey(prepared.referenceType().name())) bindException(prepared.referenceType());
                         } else if (event instanceof LocatableEvent located) {
                             thread = located.thread(); frame = 0; paused = true; stop = true;
-                            for (StepRequest request : new ArrayList<>(vm.eventRequestManager().stepRequests()))
-                                vm.eventRequestManager().deleteEventRequest(request);
+                            clearTemporaryRequests();
                             emit(active, event instanceof BreakpointEvent ? "Breakpoint hit" : event instanceof ExceptionEvent ? "Exception caught" : "Step completed", state("paused"), false);
                         }
                     }
@@ -204,6 +215,102 @@ public final class JfDebugger {
         }
         return true;
     }
+    private void clearTemporaryRequests() {
+        if (vm == null) return;
+        for (StepRequest request : new ArrayList<>(vm.eventRequestManager().stepRequests()))
+            vm.eventRequestManager().deleteEventRequest(request);
+        if (!temporaryBreakpoints.isEmpty()) {
+            vm.eventRequestManager().deleteEventRequests(temporaryBreakpoints);
+            temporaryBreakpoints.clear();
+        }
+    }
+    private void armTemporaryBreakpoints(List<Location> locations, ThreadReference filterThread) {
+        for (Location loc : locations) {
+            BreakpointRequest request = vm.eventRequestManager().createBreakpointRequest(loc);
+            if (filterThread != null) request.addThreadFilter(filterThread);
+            request.setSuspendPolicy(EventRequest.SUSPEND_ALL);
+            request.enable();
+            temporaryBreakpoints.add(request);
+        }
+    }
+    private static int bytecodeLength(byte[] code, int pc) {
+        int op = code[pc] & 0xff;
+        if (op == 0xaa) { // tableswitch
+            int pad = (4 - ((pc + 1) & 3)) & 3;
+            int base = pc + 1 + pad;
+            int low = readInt(code, base + 4);
+            int high = readInt(code, base + 8);
+            return (base + 12 + (high - low + 1) * 4) - pc;
+        }
+        if (op == 0xab) { // lookupswitch
+            int pad = (4 - ((pc + 1) & 3)) & 3;
+            int base = pc + 1 + pad;
+            int npairs = readInt(code, base + 4);
+            return (base + 8 + npairs * 8) - pc;
+        }
+        if (op == 0xc4) { // wide
+            return (pc + 1 < code.length && (code[pc + 1] & 0xff) == 0x84) ? 6 : 4;
+        }
+        return switch (op) {
+            case 0x10, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3a, 0xa9, 0xbc -> 2;
+            case 0x11, 0x13, 0x14, 0x84, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2,
+                 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xbb,
+                 0xbd, 0xc0, 0xc1, 0xc6, 0xc7 -> 3;
+            case 0xc5 -> 4;
+            case 0xb9, 0xba, 0xc8, 0xc9 -> 5;
+            default -> 1;
+        };
+    }
+    private static int readShort(byte[] code, int offset) {
+        return (short) (((code[offset] & 0xff) << 8) | (code[offset + 1] & 0xff));
+    }
+    private static int readInt(byte[] code, int offset) {
+        return ((code[offset] & 0xff) << 24) | ((code[offset + 1] & 0xff) << 16)
+            | ((code[offset + 2] & 0xff) << 8) | (code[offset + 3] & 0xff);
+    }
+    private static int findLoopExitBci(Method method, Location current) {
+        byte[] code = method.bytecodes();
+        if (code == null || code.length == 0) return -1;
+        List<int[]> loops = new ArrayList<>();
+        Map<Integer, Integer> forwardGotos = new HashMap<>();
+        int pc = 0;
+        while (pc < code.length) {
+            int op = code[pc] & 0xff;
+            int len = bytecodeLength(code, pc);
+            if (len <= 0 || pc + len > code.length) break;
+            if ((op >= 0x99 && op <= 0xa8) || op == 0xc6 || op == 0xc7) {
+                int target = pc + readShort(code, pc + 1);
+                if (target <= pc) loops.add(new int[] { target, pc + len });
+                else if (op == 0xa7) forwardGotos.put(pc, target);
+            } else if (op == 0xc8 || op == 0xc9) {
+                int target = pc + readInt(code, pc + 1);
+                if (target <= pc) loops.add(new int[] { target, pc + len });
+                else if (op == 0xc8) forwardGotos.put(pc, target);
+            }
+            pc += len;
+        }
+        if (loops.isEmpty()) return -1;
+        List<Integer> probeBcis = new ArrayList<>();
+        int curBci = (int) current.codeIndex();
+        probeBcis.add(curBci);
+        if (forwardGotos.containsKey(curBci)) probeBcis.add(forwardGotos.get(curBci));
+        try {
+            for (Location loc : method.locationsOfLine(current.lineNumber())) {
+                int bci = (int) loc.codeIndex();
+                probeBcis.add(bci);
+                if (forwardGotos.containsKey(bci)) probeBcis.add(forwardGotos.get(bci));
+            }
+        } catch (AbsentInformationException ignored) { }
+        int bestExit = -1;
+        for (int[] loop : loops) {
+            for (int probe : probeBcis) {
+                if (probe >= loop[0] && probe < loop[1]) {
+                    if (bestExit < 0 || loop[1] < bestExit) bestExit = loop[1];
+                }
+            }
+        }
+        return bestExit;
+    }
     private void bindException(ReferenceType type) {
         if (exceptions.get(type.name()) != null) return;
         ExceptionRequest request = vm.eventRequestManager().createExceptionRequest(type, true, true);
@@ -236,6 +343,48 @@ public final class JfDebugger {
                     requirePause(); paused = false; thread = null; vm.resume();
                 }
                 kind = "running";
+            } else if (command.equals("step out-loop")) {
+                StackFrame f = currentFrame();
+                Location loc = f.location();
+                Method method = loc.method();
+                int exitBci = findLoopExitBci(method, loc);
+                if (exitBci < 0) throw new IllegalStateException("Not inside a loop");
+                clearTemporaryRequests();
+                List<Location> exitLocations = new ArrayList<>();
+                try {
+                    Location nextLoc = null;
+                    for (Location candidate : method.allLineLocations()) {
+                        if (candidate.codeIndex() >= exitBci && (nextLoc == null || candidate.codeIndex() < nextLoc.codeIndex())) {
+                            nextLoc = candidate;
+                        }
+                    }
+                    if (nextLoc != null) exitLocations.add(nextLoc);
+                } catch (AbsentInformationException ignored) { }
+                if (!exitLocations.isEmpty()) armTemporaryBreakpoints(exitLocations, thread);
+                StepRequest fallback = vm.eventRequestManager().createStepRequest(thread, StepRequest.STEP_LINE, StepRequest.STEP_OUT);
+                fallback.addCountFilter(1); fallback.setSuspendPolicy(EventRequest.SUSPEND_ALL); fallback.enable();
+                active = command; paused = false; thread = null; frame = 0; vm.resume(); kind = "running";
+            } else if (command.startsWith("until ")) {
+                StackFrame f = currentFrame();
+                String targetSpec = command.substring(6).trim();
+                String className; int lineNumber;
+                int colon = targetSpec.lastIndexOf(':');
+                if (colon >= 1) {
+                    className = targetSpec.substring(0, colon).trim();
+                    lineNumber = Integer.parseInt(targetSpec.substring(colon + 1).trim());
+                } else {
+                    className = f.location().declaringType().name();
+                    lineNumber = Integer.parseInt(targetSpec);
+                }
+                if (lineNumber < 1) throw new IllegalArgumentException("Use until [Class:]line");
+                List<Location> locations = new ArrayList<>();
+                for (ReferenceType type : vm.classesByName(className)) {
+                    try { locations.addAll(type.locationsOfLine(lineNumber)); } catch (AbsentInformationException ignored) { }
+                }
+                if (locations.isEmpty()) throw new IllegalArgumentException("No executable code at " + className + ":" + lineNumber);
+                clearTemporaryRequests();
+                armTemporaryBreakpoints(locations, thread);
+                active = "until"; paused = false; thread = null; frame = 0; vm.resume(); kind = "running";
             } else if (List.of("step", "next", "step up", "stepi").contains(command)) {
                 requirePause();
                 int depth = command.equals("next") ? StepRequest.STEP_OVER : command.equals("step up") ? StepRequest.STEP_OUT : StepRequest.STEP_INTO;
@@ -279,7 +428,7 @@ public final class JfDebugger {
                 watchClass(name);
                 if (vm != null) for (ReferenceType type : vm.classesByName(name)) bindException(type);
                 text = "Exception request set for " + name;
-            } else if (command.equals("help")) text = "run, cont, suspend, next, step, stepi, step up, stop at Class:line, stop in Class.method, clear Class:line, stop, threads, thread id, where, wherei, up [n], down [n], locals, print path, dump path, catch Class, help. Expressions inspect fields/indexes without invoking methods.";
+            } else if (command.equals("help")) text = "run, cont, suspend, next, step, stepi, step up, step out-loop, until [Class:]line, stop at Class:line, stop in Class.method, clear Class:line, stop, threads, thread id, where, wherei, up [n], down [n], locals, print path, dump path, catch Class, help. Expressions inspect fields/indexes without invoking methods.";
             else throw new IllegalArgumentException("Unsupported command. Use help for the JDI console commands.");
             emit(command, text, state(kind), true);
         } catch (Exception error) { emit(command, error.toString(), state("error"), true); }

@@ -106,7 +106,7 @@ impl Debugger {
                                                     source,
                                                     true,
                                                 );
-                                                s.sync_target_for_active_source(false, cx);
+                                                s.sync_target_for_active_source(false, false, cx);
                                             }
                                         }
                                         s.layout.activate(dock::Tab::Source);
@@ -290,11 +290,15 @@ impl Debugger {
                                             .opacity(if enabled { 1.0 } else { 0.35 })
                                             .bg(this.theme.color(bp_color)),
                                     )
-                                    .on_click(cx.listener(move |s, _, window, cx| {
+                                    .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
                                         window.focus(&s.focus);
                                         if source_mode {
-                                            s.sync_target_for_active_source(false, cx);
-                                            s.toggle_breakpoint(n);
+                                            if event.modifiers().alt {
+                                                s.run_to_line(n);
+                                            } else {
+                                                s.sync_target_for_active_source(false, false, cx);
+                                                s.toggle_breakpoint(n);
+                                            }
                                             cx.notify();
                                         }
                                     })),
@@ -336,6 +340,17 @@ impl Debugger {
                                     .pr_6()
                                     .text_color(this.theme.color("foreground"))
                                     .child(styled_source_line(line, spans, &this.theme)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, event: &MouseDownEvent, window, cx| {
+                                    if source_mode && event.modifiers.alt {
+                                        window.focus(&s.focus);
+                                        s.run_to_line(n);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                }),
                             );
                         row.into_any_element()
                     })

@@ -1093,6 +1093,10 @@ impl Render for Debugger {
                 s.act("step up", cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|s, _: &StepOutLoop, _, cx| {
+                s.act("step out-loop", cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|s, _: &Pause, _, cx| {
                 s.act("suspend", cx);
                 cx.notify();
@@ -1123,6 +1127,11 @@ impl Render for Debugger {
                     "open"
                 } else if s.fields[4].focus_handle(cx).is_focused(window) {
                     "watch"
+                } else if [0, 1, 2, 8]
+                    .iter()
+                    .any(|&i| s.fields[i].focus_handle(cx).is_focused(window))
+                {
+                    "launch"
                 } else {
                     "send"
                 };

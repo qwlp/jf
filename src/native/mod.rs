@@ -129,19 +129,29 @@ pub struct Session {
 impl Session {
     #[cfg(test)]
     pub fn start(classpath: String, class: String) -> Self {
-        Self::start_options(classpath, class, Vec::new(), "main".into())
+        Self::start_options(classpath, class, Vec::new(), "main".into(), Vec::new())
     }
     pub fn start_options(
         classpath: String,
         class: String,
         breakpoints: Vec<String>,
         method: String,
+        program_args: Vec<String>,
     ) -> Self {
         let (tx, work) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let output = tx.clone();
         thread::spawn(move || {
-            let result = run(classpath, class, output, work, &events, breakpoints, method);
+            let result = run(
+                classpath,
+                class,
+                output,
+                work,
+                &events,
+                breakpoints,
+                method,
+                program_args,
+            );
             if let Err(e) = result {
                 let _ = events.send(Event::Failed(e));
             }
@@ -294,6 +304,7 @@ fn run(
     events: &Sender<Event>,
     source_breakpoints: Vec<String>,
     initial_method: String,
+    program_args: Vec<String>,
 ) -> Result<(), String> {
     if class.is_empty() || class.contains(['\n', '\r', '/', ';', '*', ',', ' ']) {
         return Err("Native launch needs a Java main class name".into());
@@ -331,6 +342,7 @@ fn run(
         .arg("-cp")
         .arg(format!("{classpath}:{}", bootstrap.display()))
         .arg(&class)
+        .args(&program_args)
         .env("LC_ALL", "C");
     let engine = engine::Engine::launch(&mut command, events, &maps)?;
     control::run(

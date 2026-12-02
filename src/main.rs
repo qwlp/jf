@@ -12,6 +12,7 @@ mod motion;
 mod native;
 mod quick_open;
 mod rad_chrome;
+mod session_state;
 mod zoom;
 use motion::Tween;
 mod icons;
@@ -36,6 +37,7 @@ actions!(
         StepOver,
         StepInto,
         StepOut,
+        StepOutLoop,
         StepInstruction,
         Pause,
         SendCommand,
@@ -86,6 +88,7 @@ struct Debugger {
     tab_headers: BTreeMap<u64, (Vec<dock::Tab>, dock::Tab, u32)>,
     layout: dock::Layout,
     layout_path: Option<std::path::PathBuf>,
+    session_path: Option<std::path::PathBuf>,
     dragging_tab: bool,
     focused_dock: u64,
     split_drag: Option<(u64, dock::Axis, dock_ui::Rect)>,
@@ -170,20 +173,22 @@ struct Debugger {
     extra_rx: mpsc::Receiver<Reply>,
 }
 impl Debugger {
+    #[cfg(test)]
     fn new(cx: &mut Context<Self>) -> Self {
+        Self::new_with_cli(session_state::CliArgs::default(), cx)
+    }
+    fn new_with_cli(cli: session_state::CliArgs, cx: &mut Context<Self>) -> Self {
         let (extra_tx, extra_rx) = mpsc::channel();
-        let layout_path = if std::env::args().any(|a| {
-            [
-                "--smoke-test",
-                "--native-smoke-test",
-                "--example-smoke-test",
-                "--inspection-smoke-test",
-            ]
-            .contains(&a.as_str())
-        }) {
+        let is_smoke = cli.is_smoke_test() || cfg!(test);
+        let layout_path = if is_smoke {
             None
         } else {
             Some(std::path::PathBuf::from(".jf/layout.json"))
+        };
+        let session_path = if is_smoke {
+            None
+        } else {
+            Some(session_state::SavedSession::default_path())
         };
         let (layout, layout_warning) = match layout_path
             .as_ref()
@@ -248,12 +253,137 @@ impl Debugger {
             }
         })
         .detach();
-        let initial_source = include_str!("../examples/Demo.java");
-        let (source_lines, source_highlights) = tokenize_java_source(initial_source);
+        let mut initial_path = "examples/Demo.java".to_string();
+        let mut initial_source = include_str!("../examples/Demo.java").to_string();
+        let mut initial_class = "Demo".to_string();
+        let mut initial_classpath = "examples".to_string();
+        let mut initial_source_root = "examples".to_string();
+        let mut initial_main_class = "Demo".to_string();
+        let mut initial_program_args = String::new();
+        let mut initial_native_method = "main".to_string();
+        let mut initial_launch_mode = LaunchMode::Auto;
+        let mut startup_note: Option<String> = None;
+        let cli_specified = cli.file_or_class.is_some()
+            || cli.classpath.is_some()
+            || cli.source_path.is_some()
+            || !cli.program_args.is_empty();
+
+        if !is_smoke {
+            if let Some(arg) = cli.file_or_class.as_deref() {
+                let arg_path = std::path::Path::new(arg);
+                if arg_path.is_file() {
+                    match std::fs::read_to_string(arg_path) {
+                        Ok(src) => {
+                            let canonical = arg_path
+                                .canonicalize()
+                                .unwrap_or_else(|_| arg_path.to_path_buf());
+                            let path_str = canonical.to_string_lossy().into_owned();
+                            let inferred =
+                                session_state::infer_target_for_source(&canonical, &src);
+                            initial_class = source_class(&path_str, &src);
+                            initial_path = path_str;
+                            initial_source = src;
+                            if let Ok(target) = inferred {
+                                initial_classpath = target.classpath;
+                                initial_source_root = target.source_path;
+                                initial_main_class = target.main_class;
+                                initial_native_method = target.native_method;
+                            } else {
+                                initial_main_class = initial_class.clone();
+                            }
+                        }
+                        Err(e) => {
+                            startup_note = Some(format!("Cannot open {arg}: {e}"));
+                        }
+                    }
+                } else {
+                    initial_main_class = arg.to_owned();
+                    initial_classpath = cli.classpath.clone().unwrap_or_else(|| ".".into());
+                    initial_source_root = cli
+                        .source_path
+                        .clone()
+                        .unwrap_or_else(|| initial_classpath.clone());
+                    let rel = format!("{}.java", arg.replace('.', "/"));
+                    for dir in std::env::split_paths(&initial_source_root)
+                        .chain(std::env::split_paths(&initial_classpath))
+                    {
+                        let candidate = dir.join(&rel);
+                        if let Ok(src) = std::fs::read_to_string(&candidate) {
+                            let canonical = candidate.canonicalize().unwrap_or(candidate);
+                            let path_str = canonical.to_string_lossy().into_owned();
+                            initial_class = source_class(&path_str, &src);
+                            initial_path = path_str;
+                            initial_source = src;
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(saved) = session_path
+                .as_ref()
+                .and_then(|p| session_state::SavedSession::load(p))
+            {
+                let saved_path = std::path::Path::new(&saved.last_file);
+                if !saved.last_file.is_empty() && saved_path.is_file() {
+                    if let Ok(src) = std::fs::read_to_string(saved_path) {
+                        initial_class = source_class(&saved.last_file, &src);
+                        initial_path = saved.last_file.clone();
+                        initial_source = src;
+                        let inferred =
+                            session_state::infer_target_for_source(saved_path, &initial_source)
+                                .ok();
+                        initial_classpath = if !saved.classpath.is_empty() {
+                            saved.classpath
+                        } else {
+                            inferred
+                                .as_ref()
+                                .map(|t| t.classpath.clone())
+                                .unwrap_or_else(|| ".".into())
+                        };
+                        initial_source_root = if !saved.source_path.is_empty() {
+                            saved.source_path
+                        } else {
+                            inferred
+                                .as_ref()
+                                .map(|t| t.source_path.clone())
+                                .unwrap_or_else(|| initial_classpath.clone())
+                        };
+                        initial_main_class = if !saved.main_class.is_empty() {
+                            saved.main_class
+                        } else {
+                            inferred
+                                .as_ref()
+                                .map(|t| t.main_class.clone())
+                                .unwrap_or_else(|| initial_class.clone())
+                        };
+                        initial_program_args = saved.program_args;
+                        if !saved.native_method.is_empty() {
+                            initial_native_method = saved.native_method;
+                        }
+                        initial_launch_mode = match saved.launch_mode.as_str() {
+                            "java" => LaunchMode::Java,
+                            "native" => LaunchMode::Native,
+                            _ => LaunchMode::Auto,
+                        };
+                    }
+                }
+            }
+
+            if let Some(cp) = cli.classpath {
+                initial_classpath = cp;
+            }
+            if let Some(sp) = cli.source_path {
+                initial_source_root = sp;
+            }
+            if !cli.program_args.is_empty() {
+                initial_program_args = session_state::join_program_args(&cli.program_args);
+            }
+        }
+
+        let (source_lines, source_highlights) = tokenize_java_source(&initial_source);
         let initial_buffer = SourceBuffer {
-            path: "examples/Demo.java".into(),
-            class: "Demo".into(),
-            source: initial_source.into(),
+            path: initial_path.clone(),
+            class: initial_class.clone(),
+            source: initial_source.clone(),
             lines: source_lines.clone(),
             highlights: source_highlights.clone(),
             scroll_y: 0.,
@@ -264,17 +394,18 @@ impl Debugger {
             cx.notify();
         });
         let goto_input = cx.new(|cx| TextInput::new("", cx).with_placeholder("Line number…"));
-        let initial_log = "Welcome to jf. Launch a class compiled with javac -g, or attach to a JDWP address.\n";
+        let initial_log = "Welcome to jf. Open any .java file and press F5 to auto-compile with javac -g and debug.\n";
         let mut debugger = Self {
             native: native::View::default(),
             native_motion: None,
             native_scroll_motion: None,
-            launch_mode: LaunchMode::Auto,
+            launch_mode: initial_launch_mode,
             text_zoom: 1.,
             tab_scrolls: BTreeMap::new(),
             tab_headers: BTreeMap::new(),
             layout,
             layout_path,
+            session_path,
             dragging_tab: false,
             focused_dock: 3,
             split_drag: None,
@@ -285,11 +416,11 @@ impl Debugger {
             bytecode_scroll: UniformListScrollHandle::new(),
             bytecode_motion: None,
             bytecode_scroll_motion: None,
-            source_root: "examples".into(),
+            source_root: initial_source_root.clone(),
             disasm_fraction: 0.36,
-            wanted_disasm_class: "Demo".into(),
+            wanted_disasm_class: initial_main_class.clone(),
             disasm_class: String::new(),
-            disasm_classpath: "examples".into(),
+            disasm_classpath: initial_classpath.clone(),
             disasm_cache: BTreeMap::new(),
             pending_disasm: BTreeSet::new(),
             menu: None,
@@ -309,7 +440,7 @@ impl Debugger {
             quick_open: None,
             open_files: vec![initial_buffer],
             active_file: 0,
-            nav_history: vec!["examples/Demo.java".into()],
+            nav_history: vec![initial_path.clone()],
             nav_index: 0,
             file_tabs_scroll: ScrollHandle::new(),
             selected_frame: 1,
@@ -338,25 +469,26 @@ impl Debugger {
             theme_loading: false,
             breakpoints: BTreeSet::new(),
             confirmed: BTreeSet::new(),
-            source: initial_source.into(),
-            source_class: "Demo".into(),
-            source_path: "examples/Demo.java".into(),
+            source: initial_source,
+            source_class: initial_class,
+            source_path: initial_path.clone(),
             current_line: None,
-            status: "Ready to debug".into(),
+            status: format!("{initial_main_class} · ready"),
             setup: false,
-            fields: [
-                "examples",
-                "examples",
-                "Demo",
-                "Demo:8",
-                "counter",
-                "help",
-                "examples/Demo.java",
-                "main",
-            ]
-            .into_iter()
-            .map(|s| cx.new(|cx| TextInput::new(s, cx)))
-            .collect(),
+            fields: vec![
+                cx.new(|cx| TextInput::new(&initial_classpath, cx).with_placeholder("Classpath…")),
+                cx.new(|cx| TextInput::new(&initial_source_root, cx).with_placeholder("Source root…")),
+                cx.new(|cx| TextInput::new(&initial_main_class, cx).with_placeholder("Main class or host:port")),
+                cx.new(|cx| TextInput::new(&format!("{initial_main_class}:8"), cx)),
+                cx.new(|cx| TextInput::new("counter", cx)),
+                cx.new(|cx| TextInput::new("help", cx)),
+                cx.new(|cx| TextInput::new(&initial_path, cx)),
+                cx.new(|cx| TextInput::new(&initial_native_method, cx)),
+                cx.new(|cx| {
+                    TextInput::new(&initial_program_args, cx)
+                        .with_placeholder("Program args (e.g. --flag \"value\")")
+                }),
+            ],
             session: None,
             log: initial_log.into(),
             log_lines: initial_log.lines().map(|l| SharedString::from(l.to_owned())).collect(),
@@ -373,7 +505,14 @@ impl Debugger {
         if let Some(e) = layout_warning {
             debugger.append_log(&format!("\nCannot restore layout: {e}\n"));
         }
-        debugger.request_disassembly("Demo");
+        if let Some(note) = startup_note {
+            debugger.append_log(&format!("\n{note}\n"));
+            debugger.status = note;
+        }
+        if cli_specified {
+            debugger.persist_session(cx);
+        }
+        debugger.request_disassembly(&initial_main_class);
         debugger
     }
     fn save_active_scroll(&mut self) {
@@ -462,49 +601,135 @@ impl Debugger {
             self.record_nav(&path);
         }
     }
-    pub(crate) fn sync_target_for_active_source(&mut self, clear_other_bps: bool, cx: &mut App) {
+    pub(crate) fn persist_session(&self, cx: &App) {
+        let Some(path) = &self.session_path else {
+            return;
+        };
+        let last_file = std::path::Path::new(&self.source_path)
+            .canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| self.source_path.clone());
+        let saved = session_state::SavedSession {
+            last_file,
+            classpath: self.value(0, cx),
+            source_path: self.value(1, cx),
+            main_class: self.value(2, cx),
+            program_args: self.value(8, cx),
+            native_method: self.value(7, cx),
+            launch_mode: match self.launch_mode {
+                LaunchMode::Java => "java",
+                LaunchMode::Native => "native",
+                LaunchMode::Auto => "auto",
+            }
+            .into(),
+        };
+        let _ = saved.save(path);
+    }
+    pub(crate) fn compile_target_if_needed(
+        &mut self,
+        classpath: &str,
+        source_path: &str,
+        main_class: &str,
+        minimum_jdk: u32,
+    ) -> bool {
+        let active =
+            (!self.source_path.is_empty()).then(|| std::path::Path::new(&self.source_path));
+        match session_state::ensure_compiled(
+            classpath,
+            source_path,
+            main_class,
+            active,
+            minimum_jdk,
+        ) {
+            Ok(session_state::CompileOutcome::Compiled {
+                source,
+                out_dir,
+                jdk_version,
+            }) => {
+                self.append_log(&format!(
+                    "\nCompiled {} with javac -g (Java {jdk_version}) → {}\n",
+                    source.display(),
+                    out_dir.display()
+                ));
+                self.disasm_cache.remove(main_class);
+                self.disasm_class.clear();
+                true
+            }
+            Ok(session_state::CompileOutcome::UpToDate | session_state::CompileOutcome::Skipped) => {
+                true
+            }
+            Err(error) => {
+                self.output_unread = true;
+                self.status = "Compilation failed · see Output".into();
+                self.append_log(&format!("\n{error}\n"));
+                false
+            }
+        }
+    }
+    pub(crate) fn sync_target_for_active_source(
+        &mut self,
+        clear_other_bps: bool,
+        force: bool,
+        cx: &mut App,
+    ) {
         if self.session.is_some() || self.native.session.is_some() {
             return;
         }
-        match example_targets::for_source(std::path::Path::new(&self.source_path)) {
-            Ok(Some(target)) => {
-                let changed = self.value(2, cx) != target.main_class
-                    || self.value(0, cx) != target.classpath;
-                if !changed {
-                    return;
-                }
-                if clear_other_bps {
-                    let prefix = format!("{}:", target.main_class);
-                    self.breakpoints.retain(|bp| bp.starts_with(&prefix));
-                }
-                self.confirmed.clear();
-                self.watches.clear();
-                self.panels.clear();
-                self.inspection = inspection::State::default();
-                self.native = native::View::default();
-                for (index, value) in [
-                    (0, target.classpath.clone()),
-                    (1, target.source_path.clone()),
-                    (2, target.main_class.clone()),
-                    (7, target.native_method),
-                ] {
-                    self.fields[index] = cx.new(|cx| TextInput::new(&value, cx));
-                }
-                self.source_root = target.source_path;
-                self.disasm_classpath = target.classpath;
-                self.disasm_cache.clear();
-                self.pending_disasm.clear();
-                self.disasm_class.clear();
-                self.listing = Listing::default();
-                self.current_line = None;
-                self.current_location = None;
-                self.bytecode_row = None;
-                self.request_disassembly(&target.main_class);
-                self.status = format!("{} · ready", target.main_class);
+        let path = std::path::Path::new(&self.source_path);
+        let is_example = example_targets::for_source(path).ok().flatten().is_some();
+        let target = match session_state::infer_target_for_source(path, &self.source) {
+            Ok(target) => target,
+            Err(error) => {
+                self.status = error;
+                return;
             }
-            Ok(None) => {}
-            Err(error) => self.status = error,
+        };
+        let current_main = self.value(2, cx);
+        let current_cp = self.value(0, cx);
+        let should_update = force
+            || is_example
+            || session_state::source_has_main(&self.source)
+            || current_main.is_empty()
+            || current_main == "Demo"
+            || current_cp != target.classpath;
+        if !should_update {
+            self.persist_session(cx);
+            return;
         }
+        let changed = current_main != target.main_class || current_cp != target.classpath;
+        if !changed && !force {
+            self.persist_session(cx);
+            return;
+        }
+        if clear_other_bps {
+            let prefix = format!("{}:", target.main_class);
+            self.breakpoints.retain(|bp| bp.starts_with(&prefix));
+        }
+        self.confirmed.clear();
+        self.watches.clear();
+        self.panels.clear();
+        self.inspection = inspection::State::default();
+        self.native = native::View::default();
+        self.fields[0] =
+            cx.new(|cx| TextInput::new(&target.classpath, cx).with_placeholder("Classpath…"));
+        self.fields[1] =
+            cx.new(|cx| TextInput::new(&target.source_path, cx).with_placeholder("Source root…"));
+        self.fields[2] = cx.new(|cx| {
+            TextInput::new(&target.main_class, cx).with_placeholder("Main class or host:port")
+        });
+        self.fields[7] = cx.new(|cx| TextInput::new(&target.native_method, cx));
+        self.source_root = target.source_path;
+        self.disasm_classpath = target.classpath;
+        self.disasm_cache.clear();
+        self.pending_disasm.clear();
+        self.disasm_class.clear();
+        self.listing = Listing::default();
+        self.current_line = None;
+        self.current_location = None;
+        self.bytecode_row = None;
+        self.request_disassembly(&target.main_class);
+        self.status = format!("{} · ready", target.main_class);
+        self.persist_session(cx);
     }
     pub(crate) fn switch_source_tab(&mut self, index: usize, record_nav: bool, cx: &mut App) {
         if index >= self.open_files.len() || index == self.active_file {
@@ -527,7 +752,7 @@ impl Debugger {
         if record_nav {
             self.record_nav(&buf.path);
         }
-        self.sync_target_for_active_source(false, cx);
+        self.sync_target_for_active_source(false, false, cx);
     }
     pub(crate) fn close_source_tab(&mut self, index: usize, cx: &mut App) {
         if self.open_files.len() <= 1 || index >= self.open_files.len() {
@@ -550,7 +775,7 @@ impl Debugger {
         self.search_cursor = 0;
         self.scroll_motion = None;
         self.restore_active_scroll();
-        self.sync_target_for_active_source(false, cx);
+        self.sync_target_for_active_source(false, false, cx);
     }
     pub(crate) fn nav_back(&mut self, cx: &mut App) {
         if self.nav_index == 0 || self.nav_history.is_empty() {
@@ -574,7 +799,7 @@ impl Debugger {
         } else if let Ok(source) = std::fs::read_to_string(path) {
             let class = source_class(path, &source);
             self.open_or_activate_buffer(path.to_owned(), class, source, false);
-            self.sync_target_for_active_source(false, cx);
+            self.sync_target_for_active_source(false, false, cx);
         }
     }
     pub(crate) fn open_source_path(&mut self, path: &str, cx: &mut App) {
@@ -654,7 +879,9 @@ impl Debugger {
         self.fields[i].read(cx).content.to_string()
     }
     fn send(&mut self, cmd: &str) {
-        if frame_command(cmd) || ["run", "cont", "next", "step", "step up", "stepi"].contains(&cmd)
+        if frame_command(cmd)
+            || ["run", "cont", "next", "step", "step up", "stepi", "step out-loop"].contains(&cmd)
+            || cmd.starts_with("until ")
         {
             self.inspection.invalidate();
         }
@@ -824,6 +1051,14 @@ impl Debugger {
         }
     }
     fn launch(&mut self, attach: bool, cx: &App) {
+        let classpath = self.value(0, cx);
+        let source_path = self.value(1, cx);
+        let target = self.value(2, cx);
+        let program_args = session_state::split_program_args(&self.value(8, cx));
+        self.persist_session(cx);
+        if !attach && !self.compile_target_if_needed(&classpath, &source_path, &target, 17) {
+            return;
+        }
         self.inspection = inspection::State::default();
         self.java_thread = "main".into();
         self.java_stack.clear();
@@ -838,29 +1073,23 @@ impl Debugger {
         self.reset_motion();
         self.current_location = None;
         self.bytecode_row = None;
-        self.source_root = self.value(1, cx);
-        let classpath = self.value(0, cx);
+        self.source_root = source_path.clone();
         if classpath != self.disasm_classpath {
             self.disasm_cache.clear();
             self.pending_disasm.clear();
             self.disasm_class.clear();
             self.listing = Listing::default();
         }
-        self.disasm_classpath = classpath;
+        self.disasm_classpath = classpath.clone();
         let class = if attach {
             self.source_class.clone()
         } else {
-            self.value(2, cx)
+            target.clone()
         };
         self.request_disassembly(&class);
         self.session = None;
         self.step_started = None;
-        match Session::start(
-            &self.value(0, cx),
-            &self.value(1, cx),
-            &self.value(2, cx),
-            attach,
-        ) {
+        match Session::start_with_args(&classpath, &source_path, &target, attach, &program_args) {
             Ok(s) => {
                 self.panels.clear();
                 self.confirmed.clear();
@@ -907,6 +1136,23 @@ impl Debugger {
             ("Enabled", "red")
         }
     }
+    pub(crate) fn run_to_line(&mut self, line: usize) {
+        if self.session.is_none() {
+            self.status = "Start and pause a Java session to run to line".into();
+            return;
+        }
+        if self.current_line.is_none() {
+            self.status = "Pause execution before running to line".into();
+            return;
+        }
+        if self.step_started.is_some() {
+            return;
+        }
+        self.step_started = Some(std::time::Instant::now());
+        self.inspection.invalidate();
+        self.status = format!("Running to {}:{}…", self.source_class, line);
+        self.send(&format!("until {}:{line}", self.source_class));
+    }
     fn toggle_breakpoint(&mut self, line: usize) {
         let bp = format!("{}:{line}", self.source_class);
         if self.breakpoints.remove(&bp) {
@@ -935,7 +1181,7 @@ impl Debugger {
                 self.open_or_activate_buffer(path, class, source, true);
                 self.tab = "Source".into();
                 self.status = format!("Source loaded · target: {}", self.value(2, cx));
-                self.sync_target_for_active_source(true, cx);
+                self.sync_target_for_active_source(true, false, cx);
             }
             Err(e) => {
                 self.status = format!("Cannot open source: {e}");
@@ -943,7 +1189,6 @@ impl Debugger {
         }
     }
     fn launch_default(&mut self, cx: &mut App) {
-        self.sync_target_for_active_source(false, cx);
         if self.effective_launch_is_java() {
             self.launch(false, cx);
         } else {
@@ -958,19 +1203,23 @@ impl Debugger {
             "mode-java" => {
                 self.launch_mode = LaunchMode::Java;
                 self.status = "Launch mode: Java (JDI)".into();
+                self.persist_session(cx);
             }
             "mode-native" => {
                 self.launch_mode = LaunchMode::Native;
                 self.status = "Launch mode: Native JIT".into();
+                self.persist_session(cx);
+            }
+            "use-current-file" => {
+                self.sync_target_for_active_source(false, true, cx);
             }
             "clear-console" => {
                 self.log.clear();
                 self.log_lines.clear();
                 self.output_unread = false;
             }
-            "launch" => self.launch_default(cx),
+            "launch" | "target-run" => self.launch_default(cx),
             "native-launch" => {
-                self.sync_target_for_active_source(false, cx);
                 self.launch_mode = LaunchMode::Native;
                 self.launch_native(cx);
             }
@@ -988,7 +1237,6 @@ impl Debugger {
             }
 
             "java-launch" => {
-                self.sync_target_for_active_source(false, cx);
                 self.launch_mode = LaunchMode::Java;
                 self.launch(false, cx);
             }
@@ -1039,12 +1287,17 @@ impl Debugger {
                     .as_ref()
                     .map(|l| l.class.clone())
                     .unwrap_or_else(|| self.source_class.clone());
-                self.disasm_class.clear();
-                self.disasm_cache.remove(&class);
-                self.request_disassembly(&class);
-                self.tab = "Source".into();
-                self.layout.activate(dock::Tab::Disassembly);
-                self.persist_layout();
+                let classpath = self.value(0, cx);
+                let source_path = self.value(1, cx);
+                if self.compile_target_if_needed(&classpath, &source_path, &class, 0) {
+                    self.disasm_classpath = classpath;
+                    self.disasm_class.clear();
+                    self.disasm_cache.remove(&class);
+                    self.request_disassembly(&class);
+                    self.tab = "Source".into();
+                    self.layout.activate(dock::Tab::Disassembly);
+                    self.persist_layout();
+                }
             }
             "refresh" => self.refresh(),
             "send" => {
@@ -1070,13 +1323,13 @@ impl Debugger {
             }
             "cont" if self.session.is_none() => self.launch_default(cx),
             cmd => {
-                if ["next", "step", "step up", "stepi"].contains(&cmd)
+                if ["next", "step", "step up", "stepi", "step out-loop"].contains(&cmd)
                     && self.current_line.is_none()
                 {
                     self.status = "Pause execution before stepping".into();
                     return;
                 }
-                if ["cont", "next", "step", "step up", "stepi"].contains(&cmd) {
+                if ["cont", "next", "step", "step up", "stepi", "step out-loop"].contains(&cmd) {
                     if self.step_started.is_some() {
                         return;
                     }
@@ -1084,6 +1337,8 @@ impl Debugger {
                     self.inspection.invalidate();
                     self.status = if cmd == "cont" {
                         "Running"
+                    } else if cmd == "step out-loop" {
+                        "Stepping out of loop…"
                     } else {
                         "Stepping…"
                     }
@@ -1124,10 +1379,13 @@ impl Debugger {
             "next" => "Step over · F10",
             "step" => "Step into · F11",
             "step up" => "Step out · Shift+F11",
+            "step out-loop" => "Step out of enclosing loop · Alt+F10",
             "stepi" => "Step one JVM bytecode instruction · Ctrl+F11",
             "console" => "Open debug console",
             "attach" => "Attach to a running JVM",
-            "setup" => "Configure debug target",
+            "target-run" => "Compile if needed and launch target",
+            "use-current-file" => "Set debug target to the active open source file",
+            "setup" => "Show or hide classpath, source path, and attach options",
             "layout" => "Reset pane layout",
             "refresh" => "Refresh debugger inspection",
             "launch" if !self.breakpoints.is_empty() => {
@@ -1146,26 +1404,34 @@ impl Debugger {
         }
         .to_owned();
         let theme = self.theme.clone();
-        let stepping = ["next", "step", "step up", "stepi"].contains(&action);
+        let stepping = ["next", "step", "step up", "stepi", "step out-loop"].contains(&action);
         let disabled = if self.native.session.is_some() {
-            (stepping || action == "cont" || action == "refresh") && !self.native.paused
+            action == "step out-loop"
+                || ((stepping || action == "cont" || action == "refresh") && !self.native.paused)
         } else {
             (stepping && self.current_line.is_none())
                 || (self.step_started.is_some() && (stepping || action == "cont"))
                 || self.session.is_none()
                     && [
-                        "suspend", "end", "next", "step", "step up", "stepi", "refresh",
+                        "suspend",
+                        "end",
+                        "next",
+                        "step",
+                        "step up",
+                        "step out-loop",
+                        "stepi",
+                        "refresh",
                     ]
                     .contains(&action)
         };
         let icon_role = match action {
-            "cont" => "green",
+            "cont" | "target-run" => "green",
             "launch" if self.session.is_some() => "blue",
             "launch" => "green",
             "end" => "red",
             _ => "foreground",
         };
-        let rest_bg = self.theme.color(if action == "launch" {
+        let rest_bg = self.theme.color(if action == "launch" || action == "target-run" {
             "lighter_background"
         } else {
             "dark_background"
@@ -1466,9 +1732,15 @@ impl Render for Tip {
     }
 }
 fn main() {
+    let cli = session_state::CliArgs::parse(std::env::args());
+    if cli.help {
+        println!("{}", session_state::CliArgs::usage());
+        return;
+    }
+    let smoke_mode = cli.smoke_mode.clone();
     Application::new()
         .with_assets(icons::Icons)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             cx.set_global(Theme::load(None));
             input::bindings(cx);
             zoom::bindings(cx);
@@ -1488,6 +1760,7 @@ fn main() {
                 KeyBinding::new("down", ConsoleHistoryNext, None),
                 KeyBinding::new("f5", Continue, None),
                 KeyBinding::new("f10", StepOver, None),
+                KeyBinding::new("alt-f10", StepOutLoop, None),
                 KeyBinding::new("f11", StepInto, None),
                 KeyBinding::new("ctrl-f11", StepInstruction, None),
                 KeyBinding::new("shift-f11", StepOut, None),
@@ -1498,6 +1771,7 @@ fn main() {
                 KeyBinding::new("enter", SendCommand, None),
                 KeyBinding::new("escape", DismissMenu, None),
             ]);
+            let cli_for_window = cli.clone();
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -1510,23 +1784,21 @@ fn main() {
                         ))),
                         ..Default::default()
                     },
-                    |window, cx| {
+                    move |window, cx| {
                         window.set_window_title("jf — Java debugger");
-                        let view = cx.new(Debugger::new);
+                        let view = cx.new(|cx| Debugger::new_with_cli(cli_for_window, cx));
                         window.focus(&view.read(cx).focus);
                         view
                     },
                 )
                 .expect("Cannot open GPUI window");
             cx.activate(true);
-            if std::env::args().any(|a| a == "--smoke-test") {
-                smoke::run(window, cx);
-            } else if std::env::args().any(|a| a == "--native-smoke-test") {
-                smoke::run_native(window, cx);
-            } else if std::env::args().any(|a| a == "--example-smoke-test") {
-                smoke::run_examples(window, cx);
-            } else if std::env::args().any(|a| a == "--inspection-smoke-test") {
-                inspection::run_smoke(window, cx);
+            match smoke_mode.as_deref() {
+                Some("--smoke-test") => smoke::run(window, cx),
+                Some("--native-smoke-test") => smoke::run_native(window, cx),
+                Some("--example-smoke-test") => smoke::run_examples(window, cx),
+                Some("--inspection-smoke-test") => inspection::run_smoke(window, cx),
+                _ => {}
             }
         });
 }

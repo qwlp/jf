@@ -356,6 +356,7 @@ fn direct_backend_breakpoints_navigation_and_method_selection() {
         "FeatureProbe".into(),
         vec![],
         "helper".into(),
+        vec![],
     );
     let mut catalog = Catalog::default();
     let mut snapshot = stopped_with_catalog(&session, &mut catalog);

@@ -25,10 +25,11 @@ fn menu_commands(name: &str) -> Vec<(&'static str, &'static str, &'static str)> 
             ("Native Assembly", "native-pane", ""),
         ],
         "Targets" => vec![
+            ("Use open file as target", "use-current-file", ""),
             ("Launch Java", "java-launch", ""),
             ("Launch native JIT", "native-launch", ""),
             ("Attach to JVM…", "attach", ""),
-            ("Configure target…", "setup", ""),
+            ("Paths & attach options…", "setup", ""),
         ],
         "Control" => vec![
             ("Run / Continue", "cont", "F5"),
@@ -39,6 +40,8 @@ fn menu_commands(name: &str) -> Vec<(&'static str, &'static str, &'static str)> 
             ("Step Into", "step", "F11"),
             ("Step Instruction", "stepi", "Ctrl F11"),
             ("Step Out", "step up", "Shift F11"),
+            ("Step Out of Loop", "step out-loop", "Alt F10"),
+            ("Run to Line (Alt+Click line)", "noop", "Alt Click"),
         ],
         _ => vec![("Debugger command help", "debugger-help", "")],
     }
@@ -178,7 +181,8 @@ impl Debugger {
                     .gap_1()
                     .child(self.control("over", "", "next", cx))
                     .child(self.control("into", "", "step", cx))
-                    .child(self.control("out", "", "step up", cx)),
+                    .child(self.control("out", "", "step up", cx))
+                    .child(self.control("return-code", "", "step out-loop", cx)),
             )
             .child(
                 div()
@@ -287,6 +291,7 @@ impl Debugger {
                                             s.layout.activate(tab);
                                             s.persist_layout();
                                         }
+                                    } else if action == "noop" {
                                     } else if action == "debugger-help" {
                                         s.inspector_tab = "Output".into();
                                         s.layout.activate(dock::Tab::Output);
@@ -307,6 +312,20 @@ impl Debugger {
             )
     }
     pub(super) fn rad_targets(&self, _height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let target_main = self.value(2, cx);
+        let target_differs = !self.source_class.is_empty() && self.source_class != target_main;
+        let mode_label = if self.native.finished {
+            "Finished"
+        } else if self.native.session.is_some() {
+            "Native"
+        } else if self.session.is_some() {
+            "Java"
+        } else if self.effective_launch_is_java() {
+            "Java"
+        } else {
+            "Native"
+        };
+        let classpath_preview = self.value(0, cx);
         div()
             .flex_1()
             .min_h_0()
@@ -322,8 +341,7 @@ impl Debugger {
                     .overflow_y_scroll()
                     .child(
                         div()
-                            .id("target-config")
-                            .h(px(32.))
+                            .h(px(34.))
                             .px_2()
                             .flex()
                             .items_center()
@@ -331,67 +349,135 @@ impl Debugger {
                             .bg(self.theme.color("lighter_background"))
                             .border_b_1()
                             .border_color(self.theme.color("subtle_border"))
-                            .cursor_pointer()
-                            .child(self.icon("play").text_color(self.theme.color("green")))
-                            .child(div().min_w_0().flex_1().truncate().child(self.value(2, cx)))
-                            .child(div().text_xs().text_color(self.theme.color("muted")).child(
-                                if self.native.finished {
-                                    "Finished"
-                                } else if self.native.session.is_some() {
-                                    "Native"
-                                } else if self.session.is_some() {
-                                    "Java"
-                                } else if self.effective_launch_is_java() {
-                                    "Java"
-                                } else {
-                                    "Native"
-                                },
-                            ))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.setup = !s.setup;
-                                cx.notify();
-                            })),
+                            .child(self.control("play", "Run", "target-run", cx))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .child(target_main),
+                            )
+                            .when(target_differs, |s| {
+                                s.child(self.control(
+                                    "target",
+                                    "Use file",
+                                    "use-current-file",
+                                    cx,
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.theme.color("muted"))
+                                    .child(mode_label),
+                            ),
                     )
-                    .when(self.setup, |s| {
-                        s.child(
-                            div()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children((0..3).map(|i| {
+                    .child(
+                        div()
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .child(self.heading("Main class"))
+                                    .child(self.fields[2].clone()),
+                            )
+                            .child(
+                                div()
+                                    .child(self.heading("Program arguments"))
+                                    .child(self.fields[8].clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("target-config")
+                                    .h(px(24.))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(self.theme.color("lighter_background")))
+                                    .child(
+                                        self.icon(if self.setup {
+                                            "chevron-down"
+                                        } else {
+                                            "chevron-right"
+                                        })
+                                        .size(px(12.))
+                                        .text_color(self.theme.color("muted")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.theme.color("muted"))
+                                            .child("Paths & Launch"),
+                                    )
+                                    .when(!self.setup && !classpath_preview.is_empty(), |s| {
+                                        s.child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(self.theme.color("muted"))
+                                                .child(format!("· {classpath_preview}")),
+                                        )
+                                    })
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.setup = !s.setup;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.setup, |s| {
+                                s.child(
                                     div()
-                                        .child(self.heading(
-                                            [
-                                                "Classpath",
-                                                "Source path",
-                                                "Main class / attach address",
-                                            ][i],
-                                        ))
-                                        .child(self.fields[i].clone())
-                                }))
-                                .child(
-                                    div()
-                                        .pt_1()
+                                        .pl_2()
+                                        .border_l_1()
+                                        .border_color(self.theme.color("subtle_border"))
                                         .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(self.control("play", "Java", "java-launch", cx))
-                                        .child(self.control("code", "Native", "native-launch", cx))
-                                        .child(self.control("link", "Attach", "attach", cx)),
-                                ),
-                        )
-                    })
-                    .when(!self.setup, |s| {
-                        s.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .text_color(self.theme.color("muted"))
-                                .child(format!("Classpath  {}", self.value(0, cx))),
-                        )
-                    }),
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .child(self.heading("Classpath"))
+                                                .child(self.fields[0].clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .child(self.heading("Source path"))
+                                                .child(self.fields[1].clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .pt_1()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(self.control(
+                                                    "play",
+                                                    "Java",
+                                                    "java-launch",
+                                                    cx,
+                                                ))
+                                                .child(self.control(
+                                                    "code",
+                                                    "Native",
+                                                    "native-launch",
+                                                    cx,
+                                                ))
+                                                .child(self.control(
+                                                    "link",
+                                                    "Attach",
+                                                    "attach",
+                                                    cx,
+                                                )),
+                                        ),
+                                )
+                            }),
+                    ),
             )
     }
     pub(super) fn rad_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
