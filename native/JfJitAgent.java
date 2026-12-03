@@ -6,12 +6,17 @@ import java.security.ProtectionDomain;
 
 /** Adds entry rendezvous points for compiled target methods for the native debugger (JDK 24+). */
 public final class JfJitAgent {
+    private static final ClassDesc GATE_CLASS = ClassDesc.of("JfNativeGate");
+    private static final MethodTypeDesc VOID_TYPE = MethodTypeDesc.of(ConstantDescs.CD_void);
+
     public static void premain(String target, Instrumentation instrumentation) throws Exception {
         Class.forName("JfNativeGate");
-        instrumentation.addTransformer(new ClassFileTransformer() {
+        String internalTarget = target.replace('.', '/');
+        ClassFileTransformer transformer = new ClassFileTransformer() {
             public byte[] transform(ClassLoader loader, String name, Class<?> type,
                                     ProtectionDomain domain, byte[] bytes) {
-                if (name == null || !name.equals(target.replace('.', '/'))) return null;
+                if (name == null || !name.equals(internalTarget)) return null;
+                instrumentation.removeTransformer(this);
                 ClassFile classFile = ClassFile.of();
                 return classFile.transformClass(classFile.parse(bytes),
                     ClassTransform.transformingMethodBodies(
@@ -19,8 +24,7 @@ public final class JfJitAgent {
                                   !method.methodName().equalsString("<clinit>"),
                         new CodeTransform() {
                             public void atStart(CodeBuilder builder) {
-                                builder.invokestatic(ClassDesc.of("JfNativeGate"), "enter",
-                                                     MethodTypeDesc.of(ConstantDescs.CD_void));
+                                builder.invokestatic(GATE_CLASS, "enter", VOID_TYPE);
                                 builder.nop(); // Keep tableswitch/lookupswitch alignment unchanged.
                             }
                             public void accept(CodeBuilder builder, CodeElement element) {
@@ -28,6 +32,7 @@ public final class JfJitAgent {
                             }
                         }));
             }
-        });
+        };
+        instrumentation.addTransformer(transformer);
     }
 }

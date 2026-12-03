@@ -1,22 +1,18 @@
 //! RAD Debugger-inspired fuzzy Quick-Open lister (Ctrl+P).
 use crate::{fuzzy, *};
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
-#[derive(Clone)]
-struct QuickEntry {
-    path: PathBuf,
-    display: String,
-    name: String,
-    dir: String,
-    is_open: bool,
+struct QuickMatch {
+    file_idx: usize,
     score: i32,
-    positions: Vec<usize>,
+    name_positions: Vec<usize>,
+    dir_positions: Vec<usize>,
 }
 
 pub struct QuickOpen {
     query: Entity<TextInput>,
-    all_files: Vec<fuzzy::IndexedFile>,
-    matches: Vec<QuickEntry>,
+    all_files: Vec<(fuzzy::IndexedFile, bool)>,
+    matches: Vec<QuickMatch>,
     selected: usize,
     target_line: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -25,7 +21,7 @@ pub struct QuickOpen {
 }
 
 impl QuickOpen {
-    fn refresh(&mut self, open_paths: &[String], cx: &App) {
+    fn refresh(&mut self, cx: &App) {
         let raw = self.query.read(cx).content.to_string();
         let (file_query, line_num) = match raw.rsplit_once(':') {
             Some((left, right)) if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) => {
@@ -34,31 +30,45 @@ impl QuickOpen {
             _ => (raw.trim(), None),
         };
         self.target_line = line_num;
+        let matcher = fuzzy::FuzzyMatcher::new(file_query);
+        let empty = matcher.is_empty();
 
         let mut scored = Vec::new();
-        for f in &self.all_files {
-            if let Some(m) = fuzzy::fuzzy_match(file_query, &f.display) {
-                let path_str = f.path.to_string_lossy();
-                let is_open = open_paths.iter().any(|p| p == path_str.as_ref() || p == &f.display);
-                let open_bonus = if is_open && file_query.is_empty() {
+        for (file_idx, (f, is_open)) in self.all_files.iter().enumerate() {
+            if let Some(m) = matcher.score(&f.display) {
+                let open_bonus = if *is_open && empty {
                     100
-                } else if is_open {
+                } else if *is_open {
                     12
                 } else {
                     0
                 };
-                scored.push(QuickEntry {
-                    path: f.path.clone(),
-                    display: f.display.clone(),
-                    name: f.name.clone(),
-                    dir: f.dir.clone(),
-                    is_open,
+                let name_offset = f.display.len().saturating_sub(f.name.len());
+                let name_positions = m
+                    .positions
+                    .iter()
+                    .filter_map(|&p| p.checked_sub(name_offset))
+                    .collect();
+                let dir_positions = m
+                    .positions
+                    .iter()
+                    .copied()
+                    .filter(|&p| p < f.dir.len())
+                    .collect();
+                scored.push(QuickMatch {
+                    file_idx,
                     score: m.score + open_bonus,
-                    positions: m.positions,
+                    name_positions,
+                    dir_positions,
                 });
             }
         }
-        scored.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.display.cmp(&b.display)));
+        let all_files = &self.all_files;
+        scored.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| all_files[a.file_idx].0.display.cmp(&all_files[b.file_idx].0.display))
+        });
         self.matches = scored;
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -82,43 +92,47 @@ impl Debugger {
             roots.push(src_root);
         }
 
-        let mut all_files = fuzzy::index_workspace_files(&roots, 2500);
-        // Ensure all currently open files are also in the index even if outside cwd.
+        // Start immediately with currently open files, then merge full workspace index asynchronously.
+        let mut initial_files = Vec::with_capacity(self.open_files.len());
+        let mut open_set: HashSet<String> = HashSet::with_capacity(self.open_files.len() * 2);
         for buf in &self.open_files {
+            open_set.insert(buf.path.clone());
+            if let Some(canon) = &buf.canonical_path {
+                open_set.insert(canon.to_string_lossy().into_owned());
+            }
             let p = PathBuf::from(&buf.path);
-            if !all_files.iter().any(|f| f.display == buf.path || f.path == p) {
-                let name = p
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                let dir = p
-                    .parent()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                all_files.push(fuzzy::IndexedFile {
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            initial_files.push((
+                fuzzy::IndexedFile {
                     path: p,
                     display: buf.path.clone(),
                     name,
                     dir,
-                });
-            }
+                },
+                true,
+            ));
         }
 
         let query = cx.new(|cx| {
             TextInput::new("", cx).with_placeholder("Quick open file (fuzzy, or file:line)…")
         });
         let subscription = cx.observe(&query, |s, _, cx| {
-            let open_paths: Vec<String> = s.open_files.iter().map(|b| b.path.clone()).collect();
             if let Some(qo) = &mut s.quick_open {
-                qo.refresh(&open_paths, cx);
+                qo.refresh(cx);
             }
             cx.notify();
         });
-        let open_paths: Vec<String> = self.open_files.iter().map(|b| b.path.clone()).collect();
         let mut qo = QuickOpen {
             query,
-            all_files,
+            all_files: initial_files,
             matches: Vec::new(),
             selected: 0,
             target_line: None,
@@ -126,9 +140,60 @@ impl Debugger {
             focus_pending: true,
             _subscription: subscription,
         };
-        qo.refresh(&open_paths, cx);
+        qo.refresh(cx);
         self.quick_open = Some(qo);
         cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let indexed = bg
+                .spawn(async move { fuzzy::index_workspace_files(&roots, 2500) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(qo) = &mut this.quick_open else {
+                    return;
+                };
+                let mut merged: Vec<(fuzzy::IndexedFile, bool)> = indexed
+                    .into_iter()
+                    .map(|f| {
+                        let is_open = open_set.contains(&f.display)
+                            || open_set.contains(f.path.to_string_lossy().as_ref());
+                        (f, is_open)
+                    })
+                    .collect();
+                for buf in &this.open_files {
+                    let p = PathBuf::from(&buf.path);
+                    if !merged.iter().any(|(f, _)| {
+                        f.display == buf.path
+                            || f.path == p
+                            || buf.canonical_path.as_ref() == Some(&f.path)
+                    }) {
+                        let name = p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let dir = p
+                            .parent()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        merged.push((
+                            fuzzy::IndexedFile {
+                                path: p,
+                                display: buf.path.clone(),
+                                name,
+                                dir,
+                            },
+                            true,
+                        ));
+                    }
+                }
+                qo.all_files = merged;
+                qo.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -151,10 +216,10 @@ impl Debugger {
                 return;
             }
         }
-        let Some(entry) = qo.matches.get(qo.selected).cloned() else {
+        let Some(m) = qo.matches.get(qo.selected) else {
             return;
         };
-        let path_str = entry.path.to_string_lossy().into_owned();
+        let path_str = qo.all_files[m.file_idx].0.path.to_string_lossy().into_owned();
         self.close_quick_open(window, cx);
         self.open_source_path(&path_str, cx);
         self.layout.activate(dock::Tab::Source);
@@ -186,24 +251,10 @@ impl Debugger {
                 range
                     .map(|index| {
                         let qo = s.quick_open.as_ref().unwrap();
-                        let entry = &qo.matches[index];
+                        let m = &qo.matches[index];
+                        let (entry, is_open) = &qo.all_files[m.file_idx];
                         let selected = qo.selected == index;
-                        // Split match positions into filename vs directory for crisp highlighting.
-                        let name_offset = entry
-                            .display
-                            .len()
-                            .saturating_sub(entry.name.len());
-                        let name_positions: Vec<usize> = entry
-                            .positions
-                            .iter()
-                            .filter_map(|&p| p.checked_sub(name_offset))
-                            .collect();
-                        let dir_positions: Vec<usize> = entry
-                            .positions
-                            .iter()
-                            .copied()
-                            .filter(|&p| p < entry.dir.len())
-                            .collect();
+                        let is_open = *is_open;
                         div()
                             .id(("quick-open-row", index))
                             .debug_selector(move || format!("quick-open-row-{index}"))
@@ -223,7 +274,7 @@ impl Debugger {
                             .child(
                                 s.icon("file")
                                     .size(px(14.))
-                                    .text_color(s.theme.color(if entry.is_open {
+                                    .text_color(s.theme.color(if is_open {
                                         "accent"
                                     } else {
                                         "muted"
@@ -235,7 +286,7 @@ impl Debugger {
                                     .text_color(s.theme.color("foreground"))
                                     .child(fuzzy::highlighted_text(
                                         &entry.name,
-                                        &name_positions,
+                                        &m.name_positions,
                                         accent,
                                     )),
                             )
@@ -249,12 +300,12 @@ impl Debugger {
                                         .text_color(s.theme.color("muted"))
                                         .child(fuzzy::highlighted_text(
                                             &entry.dir,
-                                            &dir_positions,
+                                            &m.dir_positions,
                                             accent,
                                         )),
                                 )
                             })
-                            .when(entry.is_open, |row| {
+                            .when(is_open, |row| {
                                 row.child(
                                     div()
                                         .px_1()
@@ -392,7 +443,7 @@ impl Debugger {
                             .bg(self.theme.color("dark_background"))
                             .border_t_1()
                             .border_color(self.theme.color("subtle_border"))
-                            .child("↑↓ navigate · Enter open · file:line to jump")
+                            .child("↑↓ navigate, Enter open, file:line to jump")
                             .child("Esc close"),
                     ),
             )

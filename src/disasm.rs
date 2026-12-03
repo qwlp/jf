@@ -114,9 +114,9 @@ impl Listing {
         })?;
         method
             .instructions
-            .iter()
-            .find(|(bci, _)| *bci == offset)
-            .map(|(_, row)| *row)
+            .binary_search_by_key(&offset, |(bci, _)| *bci)
+            .ok()
+            .map(|idx| method.instructions[idx].1)
     }
 }
 impl Debugger {
@@ -242,7 +242,7 @@ impl Debugger {
                     .child(self.control(
                         "into",
                         if self.disasm_width > 430. {
-                            "Instruction · Ctrl F11"
+                            "Instruction (Ctrl F11)"
                         } else if self.disasm_width > 250. {
                             "Ctrl F11"
                         } else {
@@ -365,7 +365,7 @@ impl Debugger {
                     .text_color(self.theme.color("muted"))
                     .child(if let Some(location) = &self.current_location {
                         format!(
-                            "{}::{}   BCI {}   ·   JVM bytecode",
+                            "{}::{}   BCI {}   JVM bytecode",
                             location.class,
                             location.method,
                             location
@@ -374,7 +374,7 @@ impl Debugger {
                                 .unwrap_or_else(|| "unknown".into())
                         )
                     } else {
-                        "JVM bytecode · follows the current stack location".into()
+                        "JVM bytecode (follows the current stack location)".into()
                     }),
             )
     }

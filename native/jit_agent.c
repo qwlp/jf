@@ -38,28 +38,80 @@ static int metadata(jvmtiEnv *j, jmethodID m, char **klass, char **name, char **
     }
     return 1;
 }
-static void mapping(jvmtiEnv *j, const void *address, jmethodID method, jlocation bci) {
-    char *klass = NULL, *name = NULL, *sig = NULL;
-    if (!metadata(j, method, &klass, &name, &sig)) {
-        fprintf(output, "{\"address\":%llu,\"bci\":-1,\"line\":0,\"class\":\"\",\"method\":\"\",\"signature\":\"\"}", (unsigned long long)(uintptr_t)address);
-        return;
+typedef struct MethodCache {
+    jmethodID method;
+    char *klass;
+    char *name;
+    char *sig;
+    jvmtiLineNumberEntry *lines;
+    jint line_count;
+    int is_instrumented;
+} MethodCache;
+
+static void clear_cache(jvmtiEnv *j, MethodCache *c) {
+    if (!c->method) return;
+    release(j, c->lines);
+    release(j, c->klass);
+    release(j, c->name);
+    release(j, c->sig);
+    memset(c, 0, sizeof(*c));
+}
+
+static void write_hex(FILE *f, const unsigned char *data, int size) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[4096];
+    int pos = 0;
+    for (int i = 0; i < size; ++i) {
+        if (pos + 2 > (int)sizeof(buf)) {
+            fwrite(buf, 1, (size_t)pos, f);
+            pos = 0;
+        }
+        buf[pos++] = hex[data[i] >> 4];
+        buf[pos++] = hex[data[i] & 0x0f];
     }
-    jint n = 0, line = 0;
-    jvmtiLineNumberEntry *lines = NULL;
-    if ((*j)->GetLineNumberTable(j, method, &n, &lines) == JVMTI_ERROR_NONE) {
-        for (int i = 0; i < n; ++i) if (lines[i].start_location <= bci) line = lines[i].line_number;
+    if (pos > 0) fwrite(buf, 1, (size_t)pos, f);
+}
+
+static jint find_line(const jvmtiLineNumberEntry *lines, jint n, jlocation bci) {
+    if (!lines || n <= 0) return 0;
+    jint lo = 0, hi = n;
+    while (lo < hi) {
+        jint mid = lo + (hi - lo) / 2;
+        if (lines[mid].start_location <= bci) lo = mid + 1;
+        else hi = mid;
     }
+    return lo > 0 ? lines[lo - 1].line_number : 0;
+}
+
+static void mapping(jvmtiEnv *j, MethodCache *cache, const void *address, jmethodID method, jlocation bci) {
+    if (cache->method != method) {
+        clear_cache(j, cache);
+        char *klass = NULL, *name = NULL, *sig = NULL;
+        if (!metadata(j, method, &klass, &name, &sig)) {
+            fprintf(output, "{\"address\":%llu,\"bci\":-1,\"line\":0,\"class\":\"\",\"method\":\"\",\"signature\":\"\"}", (unsigned long long)(uintptr_t)address);
+            return;
+        }
+        cache->method = method;
+        cache->klass = klass;
+        cache->name = name;
+        cache->sig = sig;
+        cache->is_instrumented = (strcmp(klass, target) == 0 && name[0] != '<');
+        if ((*j)->GetLineNumberTable(j, method, &cache->line_count, &cache->lines) != JVMTI_ERROR_NONE) {
+            cache->lines = NULL;
+            cache->line_count = 0;
+        }
+    }
+    jint line = find_line(cache->lines, cache->line_count, bci);
     /* Instrumented target methods have a 4-byte gate prefix. */
-    if (strcmp(klass, target) == 0 && name[0] != '<') {
+    if (cache->is_instrumented) {
         if (bci >= 4) bci -= 4;
         else { bci = -1; line = 0; }
     }
     fprintf(output, "{\"address\":%llu,\"bci\":%lld,\"line\":%d,\"class\":", (unsigned long long)(uintptr_t)address, (long long)bci, line);
-    string(output, klass);
-    fputs(",\"method\":", output); string(output, name);
-    fputs(",\"signature\":", output); string(output, sig);
+    string(output, cache->klass);
+    fputs(",\"method\":", output); string(output, cache->name);
+    fputs(",\"signature\":", output); string(output, cache->sig);
     fputc('}', output);
-    release(j, lines); release(j, klass); release(j, name); release(j, sig);
 }
 static void JNICALL compiled(jvmtiEnv *j, jmethodID method, jint size, const void *code,
                              jint count, const jvmtiAddrLocationMap *map, const void *info) {
@@ -82,9 +134,10 @@ static void JNICALL compiled(jvmtiEnv *j, jmethodID method, jint size, const voi
     fputs(",\"method\":", output); string(output, name);
     fputs(",\"signature\":", output); string(output, sig);
     fprintf(output, ",\"id\":%llu,\"code\":\"", entry->id);
-    for (int i = 0; i < size; ++i) fprintf(output, "%02x", ((const unsigned char *)code)[i]);
+    write_hex(output, (const unsigned char *)code, size);
     fputs("\",\"mappings\":[", output);
     int written = 0;
+    MethodCache cache = {0};
     /* HotSpot supplies innermost inlined scopes as the first frame at each PC. */
     const jvmtiCompiledMethodLoadRecordHeader *header = info;
     int inline_info = 0;
@@ -95,16 +148,17 @@ static void JNICALL compiled(jvmtiEnv *j, jmethodID method, jint size, const voi
             const PCStackInfo *pc = &record->pcinfo[i];
             if (pc->numstackframes <= 0) continue;
             if (written++) fputc(',', output);
-            mapping(j, pc->pc, pc->methods[0], pc->bcis[0]);
+            mapping(j, &cache, pc->pc, pc->methods[0], pc->bcis[0]);
         }
         inline_info = written > 0;
     }
     if (!inline_info) {
         for (int i = 0; i < count; ++i) {
             if (written++) fputc(',', output);
-            mapping(j, map[i].start_address, method, map[i].location);
+            mapping(j, &cache, map[i].start_address, method, map[i].location);
         }
     }
+    clear_cache(j, &cache);
     fputs("]}\n", output); fflush(output);
     (*j)->RawMonitorExit(j, lock);
     release(j, klass); release(j, name); release(j, sig);
@@ -138,6 +192,7 @@ static void JNICALL prepared(jvmtiEnv *j, JNIEnv *jni, jthread thread, jclass kl
     if (strcmp(signature, "LJfNativeGate;") == 0) {
         JNINativeMethod method = {"enter", "()V", (void *)gate};
         (*jni)->RegisterNatives(jni, klass, &method, 1);
+        (*j)->SetEventNotificationMode(j, JVMTI_DISABLE, JVMTI_EVENT_CLASS_PREPARE, NULL);
     }
     release(j, signature);
 }

@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Breakpoint {
     pub key: String,
     pub source: Option<String>,
@@ -20,6 +20,8 @@ struct Controller {
     method_target: Option<String>,
     gates: BTreeMap<i32, u64>,
     window: CodeWindow,
+    last_bindings: Option<Vec<Breakpoint>>,
+    decoded_addrs: BTreeMap<u64, Vec<u64>>,
     paused: bool,
     single_instruction: bool,
 }
@@ -79,14 +81,15 @@ impl Controller {
             else {
                 continue;
             };
+            let jvm_sig = format!("L{};", class.replace('.', "/"));
             let addresses = self
                 .catalog
-                .mapped_addresses(|m| m.class_name() == class && m.line == line);
+                .mapped_addresses(|m| m.class == jvm_sig && m.line == line);
             let compiled = self
                 .catalog
                 .versions
                 .iter()
-                .any(|v| v.live && class_name(&v.method.class) == class);
+                .any(|v| v.live && v.method.class == jvm_sig);
             result.push(Breakpoint {
                 key: source.clone(),
                 source: Some(source.clone()),
@@ -108,19 +111,16 @@ impl Controller {
         path: &Path,
         events: &Sender<Event>,
     ) -> Result<(), String> {
-        if path.exists() {
-            let catalog = Catalog::read(path)?;
-            let identity = |c: &Catalog| {
-                c.versions
-                    .iter()
-                    .map(|v| (v.id, v.live, v.latest))
-                    .collect::<Vec<_>>()
-            };
-            if identity(&self.catalog) != identity(&catalog) {
-                let _ = events.send(Event::Catalog(catalog.clone()));
-            }
-            self.catalog = catalog;
+        if self.catalog.refresh(path)? {
+            let _ = events.send(Event::Catalog(self.catalog.clone()));
         }
+        self.apply_breakpoints(engine, events)
+    }
+    fn apply_breakpoints(
+        &mut self,
+        engine: &mut engine::Engine,
+        events: &Sender<Event>,
+    ) -> Result<(), String> {
         self.temporary.retain(|address| {
             self.temporary_owners.get(address).is_none_or(|id| {
                 *id == 0 || self.catalog.versions.iter().any(|v| v.id == *id && v.live)
@@ -150,17 +150,28 @@ impl Controller {
         }
         engine.set_catalog(&self.catalog);
         engine.set_breakpoints(&desired)?;
-        let _ = events.send(Event::Breakpoints(bindings));
+        if self.last_bindings.as_ref() != Some(&bindings) {
+            self.last_bindings = Some(bindings.clone());
+            let _ = events.send(Event::Breakpoints(bindings));
+        }
         Ok(())
     }
-    fn valid_address(&self, address: u64) -> bool {
+    fn valid_address(&mut self, address: u64) -> bool {
         if let Some(version) = self.catalog.at(address) {
+            let vid = version.id;
+            if let Some(addrs) = self.decoded_addrs.get(&vid) {
+                return addrs.binary_search(&address).is_ok();
+            }
             if let Ok(rows) = catalog::saved_instructions(&version.method, Path::new(".")) {
-                return rows.iter().any(|i| i.address == address);
+                let addrs: Vec<u64> = rows.iter().map(|i| i.address).collect();
+                let found = addrs.binary_search(&address).is_ok();
+                self.decoded_addrs.insert(vid, addrs);
+                return found;
             }
         }
         self.latest.as_ref().is_some_and(|s| {
-            s.instructions.iter().any(|i| i.address == address) && s.method.is_none()
+            s.instructions.binary_search_by_key(&address, |i| i.address).is_ok()
+                && s.method.is_none()
         })
     }
     fn publish(
@@ -170,14 +181,14 @@ impl Controller {
         events: &Sender<Event>,
     ) -> Result<(), String> {
         self.sync(engine, maps, events)?;
-        let snapshot = engine.snapshot(&self.catalog.live_methods(), &mut self.window)?;
+        let snapshot = engine.snapshot(&self.catalog, &mut self.window)?;
         self.latest = Some(snapshot.clone());
         self.paused = true;
         self.single_instruction = false;
         self.method_target = None;
         self.temporary.clear();
         self.temporary_owners.clear();
-        self.sync(engine, maps, events)?;
+        self.apply_breakpoints(engine, events)?;
         let _ = events.send(Event::Stopped(snapshot));
         Ok(())
     }
@@ -387,18 +398,28 @@ pub(super) fn run(
         }),
         gates: BTreeMap::new(),
         window: CodeWindow::default(),
+        last_bindings: None,
+        decoded_addrs: BTreeMap::new(),
         paused: false,
         single_instruction: false,
     };
     engine.resume(false)?;
     let _ = events.send(Event::Running);
+    let mut idle_polls: u32 = 0;
     loop {
         let message = if control.paused {
+            idle_polls = 0;
             work.recv().ok()
         } else {
-            work.recv_timeout(Duration::from_micros(200)).ok()
+            let timeout = match idle_polls {
+                0..=10 => Duration::from_micros(200),
+                11..=40 => Duration::from_millis(1),
+                _ => Duration::from_millis(4),
+            };
+            work.recv_timeout(timeout).ok()
         };
         if let Some(Message::Command(action)) = message {
+            idle_polls = 0;
             if matches!(action, Action::Quit) {
                 return Ok(());
             }
@@ -419,7 +440,7 @@ pub(super) fn run(
             Some(engine::Event::Exit(code)) => {
                 if code != 0 {
                     return Err(format!(
-                        "Native target exited with code {code} · see Output"
+                        "Native target exited with code {code} (see Output)"
                     ));
                 }
                 let _ = events.send(Event::Exited);
@@ -431,13 +452,18 @@ pub(super) fn run(
                 return Ok(());
             }
             Some(engine::Event::Stop(stop)) => {
+                idle_polls = 0;
                 control.sync(&mut engine, maps, events)?;
                 let sequence = control.catalog.gates.get(&stop.tid).copied().unwrap_or(0);
                 let gate = stop.reason == "agent-or-signal"
                     && sequence > control.gates.get(&stop.tid).copied().unwrap_or(0);
                 if gate {
                     control.gates.insert(stop.tid, sequence);
-                    if control.single_instruction {
+                    if engine.user_pause {
+                        engine.user_pause = false;
+                        engine.stop.reason = "paused";
+                        control.publish(&mut engine, maps, events)?;
+                    } else if control.single_instruction {
                         control.publish(&mut engine, maps, events)?;
                     } else {
                         engine.resume(false)?;
@@ -446,7 +472,9 @@ pub(super) fn run(
                     control.publish(&mut engine, maps, events)?;
                 }
             }
-            None => {}
+            None => {
+                idle_polls = idle_polls.saturating_add(1);
+            }
         }
     }
 }

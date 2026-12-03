@@ -27,10 +27,15 @@ impl Tween {
     }
     pub fn advance(&mut self, now: Instant) -> bool {
         let t = (now.duration_since(self.start).as_secs_f32() / self.duration).min(1.);
-        let eased = 1. - (1. - t).powi(4);
         let old = self.value;
-        self.value = self.from + (self.target - self.from) * eased;
-        (old - self.value).abs() > 0.001 || t < 1. && (self.target - self.from).abs() > 0.001
+        if t >= 1. {
+            self.value = self.target;
+            (old - self.value).abs() > 0.001
+        } else {
+            let eased = 1. - (1. - t).powi(4);
+            self.value = self.from + (self.target - self.from) * eased;
+            (old - self.value).abs() > 0.001 || (self.target - self.from).abs() > 0.001
+        }
     }
 }
 impl Debugger {
@@ -73,7 +78,6 @@ impl Debugger {
             || self.scroll_motion.is_some()
             || self.native_scroll_motion.is_some()
             || self.line_trail.is_some()
-            || !self.value_changes.is_empty()
             || self
                 .execution_motion
                 .as_ref()
@@ -137,30 +141,39 @@ impl Debugger {
             changed |= t.advance(now);
             let handle = self.bytecode_scroll.0.borrow().base_handle.clone();
             let mut offset = handle.offset();
-            offset.y = px(t.value);
-            handle.set_offset(offset);
             if (t.value - t.target).abs() < 0.1 {
+                offset.y = px(t.target);
+                handle.set_offset(offset);
                 self.bytecode_scroll_motion = None;
+            } else {
+                offset.y = px(t.value);
+                handle.set_offset(offset);
             }
         }
         if let Some(t) = &mut self.scroll_motion {
             changed |= t.advance(now);
             let handle = self.editor_scroll.0.borrow().base_handle.clone();
             let mut offset = handle.offset();
-            offset.y = px(t.value);
-            handle.set_offset(offset);
             if (t.value - t.target).abs() < 0.1 {
+                offset.y = px(t.target);
+                handle.set_offset(offset);
                 self.scroll_motion = None;
+            } else {
+                offset.y = px(t.value);
+                handle.set_offset(offset);
             }
         }
         if let Some(t) = &mut self.native_scroll_motion {
             changed |= t.advance(now);
             let handle = self.native.scroll.0.borrow().base_handle.clone();
             let mut offset = handle.offset();
-            offset.y = px(t.value);
-            handle.set_offset(offset);
             if (t.value - t.target).abs() < 0.1 {
+                offset.y = px(t.target);
+                handle.set_offset(offset);
                 self.native_scroll_motion = None;
+            } else {
+                offset.y = px(t.value);
+                handle.set_offset(offset);
             }
         }
         if let Some((_, start)) = self.line_trail {
@@ -170,7 +183,6 @@ impl Debugger {
             }
         }
         if !self.value_changes.is_empty() {
-            changed = true;
             self.value_changes
                 .retain(|_, start| now.duration_since(*start) < Duration::from_millis(650));
         }

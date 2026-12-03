@@ -8,27 +8,33 @@ use std::{
 };
 
 pub fn decode(bytes: &[u8], start: u64, method: Option<&CompiledMethod>) -> Vec<Instruction> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut decoder = Decoder::with_ip(64, bytes, start, DecoderOptions::NONE);
     let mut formatter = IntelFormatter::new();
     formatter.options_mut().set_hex_prefix("0x");
     formatter.options_mut().set_hex_suffix("");
     formatter.options_mut().set_uppercase_hex(false);
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(bytes.len() / 3 + 1);
     while decoder.can_decode() {
         let instruction = decoder.decode();
         if instruction.is_invalid() {
             break;
         }
         let offset = (instruction.ip() - start) as usize;
+        let slice = &bytes[offset..offset + instruction.len()];
+        let mut hex_bytes = String::with_capacity(slice.len() * 3);
+        for (idx, &b) in slice.iter().enumerate() {
+            if idx > 0 {
+                hex_bytes.push(' ');
+            }
+            hex_bytes.push(HEX[(b >> 4) as usize] as char);
+            hex_bytes.push(HEX[(b & 0x0f) as usize] as char);
+        }
         let mut text = String::new();
         formatter.format(&instruction, &mut text);
         rows.push(Instruction {
             address: instruction.ip(),
-            bytes: bytes[offset..offset + instruction.len()]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" "),
+            bytes: hex_bytes,
             text,
             location: method.and_then(|m| m.location(instruction.ip())).cloned(),
         });
@@ -89,15 +95,14 @@ pub struct Engine {
     pub thread_lock: bool,
     pub stop: Stop,
     exited: bool,
-    user_pause: bool,
-    maps: PathBuf,
+    pub user_pause: bool,
     versions: Vec<(u64, u64, u64)>,
 }
 impl Engine {
     pub fn launch(
         command: &mut Command,
         events: &Sender<super::Event>,
-        maps: &Path,
+        _maps: &Path,
     ) -> Result<Self, String> {
         if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
             return Err("The built-in native debugger requires Linux x86-64".into());
@@ -123,16 +128,15 @@ impl Engine {
             .spawn()
             .map_err(|e| format!("Cannot launch target: {e}"))?;
         let pid = child.id() as i32;
-        for stream in [
+        for mut stream in [
             Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
             Box::new(child.stderr.take().unwrap()),
         ] {
             let events = events.clone();
             thread::spawn(move || {
-                let mut reader = BufReader::new(stream);
                 let mut bytes = [0; 4096];
                 loop {
-                    match std::io::Read::read(&mut reader, &mut bytes) {
+                    match std::io::Read::read(&mut stream, &mut bytes) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if events
@@ -186,7 +190,6 @@ impl Engine {
             },
             exited: false,
             user_pause: false,
-            maps: maps.to_path_buf(),
             versions: Vec::new(),
         })
     }
@@ -219,6 +222,17 @@ impl Engine {
         }
         Ok(bytes)
     }
+    fn read_byte(&self, address: u64) -> Result<u8, String> {
+        let mut byte = [0u8; 1];
+        let n = self
+            .memory
+            .read_at(&mut byte, address)
+            .map_err(|e| format!("Cannot read {address:#x}: {e}"))?;
+        if n == 0 {
+            return Err(format!("No readable memory at {address:#x}"));
+        }
+        Ok(byte[0])
+    }
     fn write_byte(&self, address: u64, byte: u8) -> Result<(), String> {
         self.memory
             .write_all_at(&[byte], address)
@@ -243,7 +257,7 @@ impl Engine {
                 self.patches.insert(
                     address,
                     Patch {
-                        byte: self.bytes(address, 1)?[0],
+                        byte: self.read_byte(address)?,
                         armed: false,
                         version: self
                             .versions
@@ -271,16 +285,6 @@ impl Engine {
         Ok(())
     }
     fn normalize(&mut self) -> Result<(), String> {
-        if let Ok(catalog) = Catalog::read(&self.maps) {
-            let live = catalog
-                .versions
-                .iter()
-                .filter(|v| v.live)
-                .map(|v| v.id)
-                .collect::<BTreeSet<_>>();
-            self.patches
-                .retain(|_, patch| patch.version.is_none_or(|id| live.contains(&id)));
-        }
         // Rewind every simultaneous owned INT3 hit, not just the selected thread.
         for (&tid, state) in &self.threads {
             if state.code == libc::TRAP_TRACE || state.signal != libc::SIGTRAP {
@@ -400,6 +404,11 @@ impl Engine {
             .filter(|v| v.live)
             .map(|v| (v.id, v.method.address, v.method.address + v.method.size))
             .collect();
+        self.patches.retain(|_, patch| {
+            patch
+                .version
+                .is_none_or(|id| self.versions.iter().any(|(vid, _, _)| *vid == id))
+        });
     }
     pub fn pause(&mut self) -> Result<(), String> {
         self.user_pause = true;
@@ -574,22 +583,36 @@ impl Engine {
     }
     pub fn snapshot(
         &mut self,
-        methods: &[CompiledMethod],
+        catalog: &Catalog,
         window: &mut CodeWindow,
     ) -> Result<Snapshot, String> {
         let regs = self.regs(self.selected)?;
         let pc = regs.rip;
-        let method = methods.iter().rev().find(|m| m.contains(pc)).cloned();
+        let version = catalog.at(pc);
+        let method = version.map(|v| v.method.clone());
         let (start, end) = window.range(pc, method.as_ref());
-        let bytes = self.bytes(start, (end - start) as usize)?;
-        let instructions = decode(&bytes, start, method.as_ref());
-        if !instructions.iter().any(|i| i.address == pc) {
-            return Err(format!("No instruction boundary at {pc:#x}"));
-        }
-        *window = CodeWindow {
-            start,
-            end,
-            instructions: instructions.iter().map(|i| i.address).collect(),
+        let version_id = version.map(|v| v.id);
+        let instructions = if version_id.is_some()
+            && window.version_id == version_id
+            && window.start == start
+            && window.end == end
+            && window.instructions.binary_search(&pc).is_ok()
+        {
+            window.cached_instructions.clone()
+        } else {
+            let bytes = self.bytes(start, (end - start) as usize)?;
+            let decoded = decode(&bytes, start, method.as_ref());
+            if decoded.binary_search_by_key(&pc, |i| i.address).is_err() {
+                return Err(format!("No instruction boundary at {pc:#x}"));
+            }
+            *window = CodeWindow {
+                start,
+                end,
+                version_id,
+                instructions: decoded.iter().map(|i| i.address).collect(),
+                cached_instructions: decoded.clone(),
+            };
+            decoded
         };
         let registers = [
             ("rax", regs.rax),

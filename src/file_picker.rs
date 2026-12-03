@@ -48,6 +48,7 @@ fn format_size(bytes: u64) -> String {
 impl Picker {
     fn refresh(&mut self, cx: &App) {
         let query = self.filter.read(cx).content.to_string();
+        let matcher = fuzzy::FuzzyMatcher::new(&query);
         let mut matched: Vec<(i32, Entry)> = self
             .entries
             .iter()
@@ -58,13 +59,13 @@ impl Picker {
                         || entry.path.extension().is_some_and(|e| e == "java"))
             })
             .filter_map(|entry| {
-                let m = fuzzy::fuzzy_match(&query, &entry.name)?;
+                let m = matcher.score(&entry.name)?;
                 let mut e = entry.clone();
                 e.positions = m.positions;
                 Some((m.score, e))
             })
             .collect();
-        if !query.trim().is_empty() {
+        if !matcher.is_empty() {
             matched.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| (!a.1.directory).cmp(&(!b.1.directory)))
@@ -78,6 +79,7 @@ impl Picker {
     }
 
     fn update_preview(&mut self) {
+        use std::io::BufRead;
         let Some(entry) = self.visible.get(self.selected) else {
             self.preview = None;
             return;
@@ -93,12 +95,36 @@ impl Picker {
         {
             return;
         }
-        let Ok(raw) = std::fs::read_to_string(&entry.path) else {
+        let Ok(file) = std::fs::File::open(&entry.path) else {
             self.preview = None;
             return;
         };
-        let snippet: String = raw.lines().take(40).collect::<Vec<_>>().join("\n");
-        let (lines, highlights) = tokenize_java_source(&snippet);
+        let mut reader = std::io::BufReader::new(file);
+        let mut snippet = String::new();
+        let mut line_buf = String::new();
+        for _ in 0..40 {
+            line_buf.clear();
+            match reader.read_line(&mut line_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    snippet.push_str(&line_buf);
+                    if snippet.len() >= 32 * 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+        let is_java = entry.path.extension().is_some_and(|e| e == "java");
+        let (lines, highlights) = if is_java {
+            tokenize_java_source(&snippet)
+        } else {
+            let ls: Vec<SharedString> = snippet
+                .lines()
+                .map(|l| SharedString::from(l.replace('\t', "    ")))
+                .collect();
+            let hs = vec![Vec::new(); ls.len()];
+            (ls, hs)
+        };
         self.preview = Some(FilePreview {
             path: entry.path.clone(),
             lines,
@@ -249,15 +275,24 @@ impl Debugger {
             return;
         }
         // Keep the dialog and the previous source intact when a file cannot be read.
-        if let Err(error) = std::fs::read_to_string(&path) {
-            if let Some(picker) = &mut self.file_picker {
-                picker.error = Some(format!("Cannot open file: {error}"));
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(error) => {
+                if let Some(picker) = &mut self.file_picker {
+                    picker.error = Some(format!("Cannot open file: {error}"));
+                }
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
-        }
-        self.fields[6] = cx.new(|cx| TextInput::new(&path.to_string_lossy(), cx));
-        self.open_source(cx);
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        self.fields[6] = cx.new(|cx| TextInput::new(&path_str, cx));
+        self.reset_motion();
+        let class = source_class(&path_str, &source);
+        self.open_or_activate_buffer(path_str, class, source, true);
+        self.tab = "Source".into();
+        self.status = format!("Source loaded: {}", self.value(2, cx));
+        self.sync_target_for_active_source(true, false, cx);
         self.path_open = false;
         self.layout.activate(dock::Tab::Source);
         self.persist_layout();
@@ -599,7 +634,7 @@ impl Debugger {
                             )
                             .child(self.picker_button(
                                 "close",
-                                "Cancel · Esc",
+                                "Cancel (Esc)",
                                 "cancel",
                                 false,
                                 cx,
@@ -614,17 +649,17 @@ impl Debugger {
                             .gap_1()
                             .border_b_1()
                             .border_color(self.theme.color("subtle_border"))
-                            .child(self.picker_button("back", "Back · Alt+Left", "back", false, cx))
+                            .child(self.picker_button("back", "Back (Alt+Left)", "back", false, cx))
                             .child(self.picker_button(
                                 "chevron-right",
-                                "Forward · Alt+Right",
+                                "Forward (Alt+Right)",
                                 "forward",
                                 false,
                                 cx,
                             ))
                             .child(self.picker_button(
                                 "up",
-                                "Parent folder · Alt+Up",
+                                "Parent folder (Alt+Up)",
                                 "parent",
                                 false,
                                 cx,

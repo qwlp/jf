@@ -1,10 +1,11 @@
 //! Select a compatible, complete JDK rather than resolving Java tools independently.
 use std::{
-    collections::BTreeSet,
+    collections::HashSet,
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 #[derive(Clone, Debug)]
@@ -45,30 +46,43 @@ impl Jdk {
     }
 }
 
-fn candidates() -> Vec<Jdk> {
-    let mut homes = Vec::new();
+fn discover_candidates() -> Vec<Jdk> {
+    let mut raw_homes = Vec::new();
     // Canonicalize each tool: /usr/bin and version-manager paths can point at different JDKs.
     for tool in ["java", "javac", "javap"] {
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
             if let Ok(binary) = fs::canonicalize(dir.join(tool)) {
                 if let Some(home) = binary.parent().and_then(Path::parent) {
-                    homes.push(home.to_path_buf());
+                    raw_homes.push(home.to_path_buf());
                 }
             }
         }
     }
     if let Some(home) = std::env::var_os("JAVA_HOME") {
-        homes.push(PathBuf::from(home));
+        raw_homes.push(PathBuf::from(home));
     }
     if let Ok(entries) = fs::read_dir("/usr/lib/jvm") {
-        homes.extend(entries.flatten().map(|entry| entry.path()));
+        raw_homes.extend(entries.flatten().map(|entry| entry.path()));
     }
-    let mut seen = BTreeSet::new();
-    homes
-        .into_iter()
-        .filter_map(|home| Jdk::from_home(&home))
-        .filter(|jdk| seen.insert(jdk.home.clone()))
-        .collect()
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for home in raw_homes {
+        let Ok(canon) = fs::canonicalize(&home) else {
+            continue;
+        };
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        if let Some(jdk) = Jdk::from_home(&canon) {
+            result.push(jdk);
+        }
+    }
+    result
+}
+
+fn candidates() -> &'static [Jdk] {
+    static CACHED: OnceLock<Vec<Jdk>> = OnceLock::new();
+    CACHED.get_or_init(discover_candidates)
 }
 
 fn class_version(classpath: &str, class: &str) -> Option<u32> {
@@ -87,7 +101,7 @@ fn class_version(classpath: &str, class: &str) -> Option<u32> {
 }
 
 fn choose(
-    jdks: Vec<Jdk>,
+    jdks: &[Jdk],
     class: &str,
     class_major: Option<u32>,
     minimum: u32,
@@ -128,7 +142,7 @@ pub fn select(classpath: &str, class: &str, minimum: u32) -> Result<Jdk, String>
     if let Some(home) = std::env::var_os("JF_JAVA_HOME") {
         let jdk =
             Jdk::from_home(Path::new(&home)).ok_or("JF_JAVA_HOME must point to a complete JDK")?;
-        return choose(vec![jdk], class, major, minimum);
+        return choose(&[jdk], class, major, minimum);
     }
     choose(candidates(), class, major, minimum)
 }
@@ -144,18 +158,18 @@ mod tests {
     }
     #[test]
     fn newer_class_uses_compatible_tools_despite_older_launcher() {
-        let selected = choose(vec![jdk(25), jdk(27)], "Demo", Some(71), 0).unwrap();
+        let selected = choose(&[jdk(25), jdk(27)], "Demo", Some(71), 0).unwrap();
         assert_eq!(selected.version, 27);
         assert_eq!(selected.tool("javap"), PathBuf::from("/jdk-27/bin/javap"));
         assert_eq!(selected.tool("java"), PathBuf::from("/jdk-27/bin/java"));
         assert_eq!(
-            choose(vec![jdk(25), jdk(27)], "Older", Some(69), 0)
+            choose(&[jdk(25), jdk(27)], "Older", Some(69), 0)
                 .unwrap()
                 .version,
             27
         );
         assert_eq!(
-            choose(vec![jdk(25), jdk(27)], "InJar", None, 24)
+            choose(&[jdk(25), jdk(27)], "InJar", None, 24)
                 .unwrap()
                 .version,
             27
@@ -163,11 +177,11 @@ mod tests {
     }
     #[test]
     fn incompatible_jdk_reports_required_version() {
-        let error = choose(vec![jdk(25)], "Demo", Some(71), 0).unwrap_err();
+        let error = choose(&[jdk(25)], "Demo", Some(71), 0).unwrap_err();
         assert!(error.contains("requires Java 27"));
         assert!(error.contains("Java 25"));
         assert!(
-            choose(vec![jdk(21)], "Native", None, 24)
+            choose(&[jdk(21)], "Native", None, 24)
                 .unwrap_err()
                 .contains("Java 24+")
         );

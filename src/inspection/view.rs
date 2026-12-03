@@ -28,6 +28,7 @@ impl Debugger {
             id: String::new(),
             start: 0,
             watches: Some(self.watches.clone()),
+            visualize: false,
         });
     }
     pub(crate) fn request_value_children(&mut self, id: &str, start: usize) {
@@ -47,6 +48,7 @@ impl Debugger {
             id: id.into(),
             start,
             watches: None,
+            visualize: false,
         });
     }
     pub(crate) fn toggle_value(&mut self, id: &str) {
@@ -207,6 +209,9 @@ impl Debugger {
                 let name_info = tip_info.clone();
                 let theme = self.theme.clone();
                 let can_expand = node.expandable;
+                let can_visualize = node.expandable && node.kind != "fields";
+                let viz_id = node.id.clone();
+                let viz_name = node.name.clone();
                 let remove = node.name.clone();
                 div()
                     .id(("inspection-row", index))
@@ -299,6 +304,31 @@ impl Debugger {
                                 0.24,
                             )),
                     )
+                    .when(can_visualize, |row| {
+                        row.child(
+                            div()
+                                .id(("visualize-node", index))
+                                .debug_selector(move || format!("inspect-visualize-{index}"))
+                                .w(px(24.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(self.theme.color("muted"))
+                                .hover(|s| {
+                                    s.text_color(self.theme.color("accent"))
+                                        .bg(self.theme.color("selection"))
+                                })
+                                .child(self.icon("object").size(px(12.)))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.pin_and_visualize(viz_id.clone(), viz_name.clone());
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(watch, |row| {
                         row.child(
                             div()
@@ -315,7 +345,6 @@ impl Debugger {
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.watches.retain(|w| w != &remove);
                                     s.inspection.watches.retain(|n| n.name != remove);
-                                    s.request_value_snapshot();
                                     cx.stop_propagation();
                                     cx.notify();
                                 })),

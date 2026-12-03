@@ -5,7 +5,7 @@ pub mod transport;
 mod view;
 use serde::Deserialize;
 pub use smoke::run as run_smoke;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -36,13 +36,19 @@ pub struct Response {
     pub error: Option<String>,
     pub locals_error: Option<String>,
 }
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Children {
     pub nodes: Vec<Node>,
     pub next: usize,
     pub total: usize,
     pub error: Option<String>,
 }
+struct PrevSummary {
+    summary: String,
+    object_id: Option<u64>,
+    type_name: String,
+}
+
 #[derive(Default)]
 pub struct State {
     pub epoch: u64,
@@ -56,7 +62,7 @@ pub struct State {
     pub locals_error: Option<String>,
     pub stale: bool,
     pub loading: bool,
-    previous: BTreeMap<String, Node>,
+    previous: HashMap<String, PrevSummary>,
     context: String,
 }
 impl State {
@@ -67,19 +73,29 @@ impl State {
         self.pending.clear();
     }
     pub fn begin(&mut self, context: String) -> u64 {
-        self.previous = if self.context == context {
-            self.locals
+        self.previous.clear();
+        if self.context == context {
+            let old_children = std::mem::take(&mut self.children);
+            for n in self
+                .locals
                 .iter()
                 .chain(&self.watches)
-                .chain(self.children.values().flat_map(|v| &v.nodes))
-                .map(|n| (n.id.clone(), n.clone()))
-                .collect()
+                .chain(old_children.values().flat_map(|v| &v.nodes))
+            {
+                self.previous.insert(
+                    n.id.clone(),
+                    PrevSummary {
+                        summary: n.summary.clone(),
+                        object_id: n.object_id,
+                        type_name: n.type_name.clone(),
+                    },
+                );
+            }
         } else {
-            BTreeMap::new()
-        };
+            self.children.clear();
+        }
         self.context = context;
         self.epoch += 1;
-        self.children.clear();
         self.pending.clear();
         self.changed.clear();
         self.error = None;
@@ -92,6 +108,7 @@ impl State {
         if response.epoch != self.epoch {
             return vec![];
         }
+        let mut to_expand = Vec::new();
         if response.kind == "snapshot" {
             self.loading = false;
             self.stale = false;
@@ -99,10 +116,40 @@ impl State {
             self.locals_error = response.locals_error;
             self.locals = response.locals;
             self.watches = response.watches;
-            self.compare(self.locals.iter().chain(&self.watches).cloned().collect());
+            for node in self.locals.iter().chain(&self.watches) {
+                if self.previous.get(&node.id).is_some_and(|old| {
+                    old.summary != node.summary
+                        || old.object_id != node.object_id
+                        || old.type_name != node.type_name
+                }) {
+                    self.changed.insert(node.id.clone());
+                }
+                if node.expandable
+                    && self.expanded.contains(&node.id)
+                    && !self.children.contains_key(&node.id)
+                    && !self.pending.contains(&node.id)
+                {
+                    to_expand.push(node.id.clone());
+                }
+            }
         } else {
             self.pending.remove(&response.id);
-            self.compare(response.nodes.clone());
+            for node in &response.nodes {
+                if self.previous.get(&node.id).is_some_and(|old| {
+                    old.summary != node.summary
+                        || old.object_id != node.object_id
+                        || old.type_name != node.type_name
+                }) {
+                    self.changed.insert(node.id.clone());
+                }
+                if node.expandable
+                    && self.expanded.contains(&node.id)
+                    && !self.children.contains_key(&node.id)
+                    && !self.pending.contains(&node.id)
+                {
+                    to_expand.push(node.id.clone());
+                }
+            }
             let children = self.children.entry(response.id).or_default();
             if response.start == 0 {
                 children.nodes.clear();
@@ -112,29 +159,7 @@ impl State {
             children.next = response.next;
             children.error = response.error;
         }
-        self.locals
-            .iter()
-            .chain(&self.watches)
-            .chain(self.children.values().flat_map(|v| &v.nodes))
-            .filter(|n| {
-                n.expandable
-                    && self.expanded.contains(&n.id)
-                    && !self.children.contains_key(&n.id)
-                    && !self.pending.contains(&n.id)
-            })
-            .map(|n| n.id.clone())
-            .collect()
-    }
-    fn compare(&mut self, nodes: Vec<Node>) {
-        for node in nodes {
-            if self.previous.get(&node.id).is_some_and(|old| {
-                old.summary != node.summary
-                    || old.object_id != node.object_id
-                    || old.type_name != node.type_name
-            }) {
-                self.changed.insert(node.id);
-            }
-        }
+        to_expand
     }
     pub fn previous_value(&self, id: &str) -> Option<&str> {
         self.previous.get(id).map(|node| node.summary.as_str())

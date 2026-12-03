@@ -61,6 +61,7 @@ impl Debugger {
         let icon_name = match tab {
             Tab::Source => "file",
             Tab::Disassembly => "code",
+            Tab::Visualizer => "object",
             Tab::Targets | Tab::Threads => "link",
             Tab::CallStack => "stack",
             Tab::Output => "terminal",
@@ -147,6 +148,8 @@ impl Debugger {
                     s.inspect("threads");
                 } else if tab == Tab::Output {
                     s.output_unread = false;
+                } else if tab == Tab::Visualizer {
+                    s.request_visualize_active();
                 }
                 s.persist_layout();
                 cx.notify();
@@ -778,6 +781,7 @@ impl Debugger {
                 self.disassembly_pane(0., cx).into_any_element()
             }
             Tab::NativeAssembly => self.native_pane(cx).into_any_element(),
+            Tab::Visualizer => self.visualizer_pane(cx).into_any_element(),
             Tab::Targets => self.rad_targets(0., cx).into_any_element(),
             Tab::Locals | Tab::Watch => {
                 self.inspector_tab = tab.label().into();
@@ -933,7 +937,10 @@ impl Debugger {
 impl Render for Debugger {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.has_active_motion() {
-            window.request_animation_frame();
+            self.advance_motion();
+            if self.has_active_motion() {
+                window.request_animation_frame();
+            }
         }
         let rect = Rect {
             x: 4.,
@@ -1097,6 +1104,10 @@ impl Render for Debugger {
                 s.act("step out-loop", cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|s, _: &StepBack, _, cx| {
+                s.act("step-back", cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|s, _: &Pause, _, cx| {
                 s.act("suspend", cx);
                 cx.notify();
@@ -1155,33 +1166,48 @@ impl Render for Debugger {
             }))
             .on_mouse_move(cx.listener(|s, event: &MouseMoveEvent, _, cx| {
                 if let Some((id, axis, rect)) = s.split_drag {
-                    let ratio = if axis == Axis::Horizontal {
-                        (f32::from(event.position.x) - rect.x) / rect.w
-                    } else {
-                        (f32::from(event.position.y) - rect.y) / rect.h
-                    };
-                    s.layout.resize(id, ratio);
-                    cx.notify();
+                    let denom = if axis == Axis::Horizontal { rect.w } else { rect.h };
+                    if denom > 1.0 {
+                        let ratio = if axis == Axis::Horizontal {
+                            (f32::from(event.position.x) - rect.x) / denom
+                        } else {
+                            (f32::from(event.position.y) - rect.y) / denom
+                        };
+                        s.layout.resize(id, ratio);
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
+                    let mut changed = false;
                     if s.split_drag.take().is_some() {
                         s.persist_layout();
+                        changed = true;
                     }
-                    s.dragging_tab = false;
-                    cx.notify();
+                    if std::mem::take(&mut s.dragging_tab) {
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
+                    let mut changed = false;
                     if s.split_drag.take().is_some() {
                         s.persist_layout();
+                        changed = true;
                     }
-                    s.dragging_tab = false;
-                    cx.notify();
+                    if std::mem::take(&mut s.dragging_tab) {
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 }),
             )
             .child(self.rad_menu_bar(cx))

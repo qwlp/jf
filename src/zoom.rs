@@ -33,8 +33,10 @@ impl Debugger {
         ] {
             let handle = scroll.0.borrow().base_handle.clone();
             let mut offset = handle.offset();
-            offset.y *= ratio;
-            handle.set_offset(offset);
+            if f32::from(offset.y) != 0. {
+                offset.y *= ratio;
+                handle.set_offset(offset);
+            }
         }
         self.text_zoom = zoom;
         cx.notify();
@@ -55,8 +57,8 @@ impl Debugger {
                                 let steps = (delta / 25.).clamp(-3., 3.);
                                 s.set_text_zoom(s.text_zoom + steps * 0.1, cx);
                             });
+                            cx.stop_propagation();
                         }
-                        cx.stop_propagation();
                     }
                 });
             },

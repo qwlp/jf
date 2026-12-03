@@ -1,12 +1,13 @@
 use super::{Action as NativeAction, CompiledMethod, Event, Session as NativeSession, Snapshot};
 use crate::*;
 
+use std::collections::HashSet;
+
 pub struct View {
     pub session: Option<NativeSession>,
     pub paused: bool,
     pub finished: bool,
     pub snapshot: Option<Snapshot>,
-    pub methods: Vec<CompiledMethod>,
     pub message: String,
     pub scroll: UniformListScrollHandle,
     pub pending_step: bool,
@@ -19,6 +20,7 @@ pub struct View {
     pub changes: BTreeMap<String, String>,
     pub catalog: super::Catalog,
     pub bindings: Vec<super::control::Breakpoint>,
+    pub bound_addresses: HashSet<u64>,
     pub selected_address: Option<u64>,
     pub shown_version: Option<u64>,
     pub methods_open: bool,
@@ -31,7 +33,6 @@ impl Default for View {
             paused: false,
             finished: false,
             snapshot: None,
-            methods: vec![],
             message: "Launch a native JIT session to inspect and step through machine code.".into(),
             scroll: UniformListScrollHandle::new(),
             pending_step: false,
@@ -44,6 +45,7 @@ impl Default for View {
             changes: BTreeMap::new(),
             catalog: super::Catalog::default(),
             bindings: Vec::new(),
+            bound_addresses: HashSet::new(),
             selected_address: None,
             shown_version: None,
             methods_open: false,
@@ -187,7 +189,7 @@ impl Debugger {
                     .is_some_and(|v| !v.live)
             })
         {
-            self.native.message = "Unloaded compilation · inspection only".into();
+            self.native.message = "Unloaded compilation (inspection only)".into();
             return true;
         }
         let command = match action {
@@ -275,10 +277,16 @@ impl Debugger {
             match event {
                 Event::Log(text) => self.append_log(&text),
                 Event::Catalog(catalog) => {
-                    self.native.methods = catalog.live_methods();
                     self.native.catalog = catalog;
                 }
-                Event::Breakpoints(bindings) => self.native.bindings = bindings,
+                Event::Breakpoints(bindings) => {
+                    self.native.bound_addresses = bindings
+                        .iter()
+                        .filter(|b| b.bound)
+                        .flat_map(|b| b.addresses.iter().copied())
+                        .collect();
+                    self.native.bindings = bindings;
+                }
                 Event::Listing {
                     version,
                     instructions,
@@ -313,7 +321,7 @@ impl Debugger {
                     self.native.paused = true;
                     self.pause_generation += 1;
                     self.status = format!(
-                        "{} · thread {} · {:#x}",
+                        "{} (thread {}, {:#x})",
                         if snapshot.reason == "signal-received" {
                             "Paused on signal"
                         } else {
@@ -362,7 +370,7 @@ impl Debugger {
                     }
                     self.native.pending_step = false;
                     self.native.message =
-                        "Program finished · showing last assembly and register values".into();
+                        "Program finished — showing last assembly and register values".into();
                     self.status = self.native.message.clone();
                     self.current_line = None;
                     self.current_location = None;
@@ -447,12 +455,12 @@ impl Debugger {
             .map(|i| i.address)
             .unwrap_or(instruction.address);
         let address = instruction.address;
-        let detail = format!("{address:#x}  ·  {}", instruction.bytes);
+        let detail = format!("{address:#x}  {}", instruction.bytes);
         let theme = self.theme.clone();
         let mapping = instruction.location.as_ref().filter(|m| m.line > 0);
         let source = mapping.map(|m| {
             format!(
-                "{}::{}{} · line {} · BCI {}",
+                "{}::{}{} line {} BCI {}",
                 m.class_name(),
                 m.method,
                 m.signature,
@@ -461,11 +469,7 @@ impl Debugger {
             )
         });
         let source_theme = self.theme.clone();
-        let bound = self
-            .native
-            .bindings
-            .iter()
-            .any(|b| b.bound && b.addresses.contains(&address));
+        let bound = self.native.bound_addresses.contains(&address);
         let selected = self.native.selected_address == Some(address);
         let row = div()
             .debug_selector(move || format!("native-{address:x}"))
@@ -691,16 +695,16 @@ impl Debugger {
                 let id = version.id;
                 let name = format!("{}{}", version.method.method, version.method.signature);
                 let tip = format!(
-                    "{} · v{} · {:#x} · {}",
+                    "{} v{} ({:#x}, {})",
                     version.method.label(),
                     version.revision,
                     version.method.address,
                     if !version.live {
-                        "unloaded · inspection only"
+                        "unloaded (inspection only)"
                     } else if version.latest {
-                        "live · newest compilation"
+                        "live (newest compilation)"
                     } else {
-                        "live · older compilation"
+                        "live (older compilation)"
                     }
                 );
                 let theme = self.theme.clone();
@@ -727,7 +731,7 @@ impl Debugger {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(format!("{} · v{}", version.method.method, version.revision)),
+                            .child(format!("{} v{}", version.method.method, version.revision)),
                     )
                     .child(
                         div()
@@ -808,7 +812,7 @@ impl Debugger {
                     "{}{}",
                     m.method,
                     version
-                        .map(|v| format!(" · v{}", v.revision))
+                        .map(|v| format!(" v{}", v.revision))
                         .unwrap_or_default()
                 )
             })
@@ -834,7 +838,7 @@ impl Debugger {
             .map(|i| format!("{:#x}   {}", i.address, i.text))
             .unwrap_or_else(|| "F11 / F10".into());
         let register_tip = format!(
-            "CPU registers · {} changed; hover a value for before/after",
+            "CPU registers ({} changed; hover a value for before/after)",
             self.native.changes.len()
         );
         let unresolved = self
@@ -903,7 +907,7 @@ impl Debugger {
                     ))
                     .child(self.native_button(
                         "target",
-                        "Run to selected instruction · Ctrl Enter",
+                        "Run to selected instruction (Ctrl Enter)",
                         "native-run-to",
                         false,
                         self.native.paused && self.native.selected_address.is_some() && live,
@@ -911,7 +915,7 @@ impl Debugger {
                     ))
                     .child(self.native_button(
                         "line-step",
-                        "Next mapped Java line · Ctrl F10",
+                        "Next mapped Java line (Ctrl F10)",
                         "native-line",
                         false,
                         self.native.paused,
@@ -919,7 +923,7 @@ impl Debugger {
                     ))
                     .child(self.native_button(
                         "out",
-                        "Run back to compiled Java · Alt F11",
+                        "Run back to compiled Java (Alt F11)",
                         "native-return",
                         false,
                         self.native.paused && snapshot.is_some_and(|s| s.method.is_none()),
@@ -976,10 +980,10 @@ impl Debugger {
                                 .size(px(13.))
                                 .text_color(self.theme.color("muted")),
                         )
-                        .child(div().flex_1().text_xs().child("Finished · last snapshot"))
+                        .child(div().flex_1().text_xs().child("Finished (last snapshot)"))
                         .child(self.native_button(
                             "refresh",
-                            "Run again · F5",
+                            "Run again (F5)",
                             "native-launch",
                             false,
                             true,
@@ -1003,7 +1007,7 @@ impl Debugger {
                     }))
                     .child(self.icon("out").size(px(11.)))
                     .child(div().flex_1().truncate().child(if !live {
-                        "Unloaded · inspection only".into()
+                        "Unloaded (inspection only)".into()
                     } else if pc_in_view {
                         step_text
                     } else {
@@ -1019,7 +1023,7 @@ impl Debugger {
                         .gap_2()
                         .child(self.native_button(
                             "play",
-                            "Start native debugging · F5",
+                            "Start native debugging (F5)",
                             "native-launch",
                             false,
                             self.native.session.is_none(),

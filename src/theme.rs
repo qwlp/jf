@@ -1,5 +1,11 @@
-use gpui::{Global, Rgba, rgb};
-use std::{collections::BTreeMap, path::PathBuf, process::Command};
+use gpui::{Global, Rgba, SharedString, rgb};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::SystemTime,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
@@ -53,12 +59,28 @@ impl Palette {
     }
 }
 
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Theme {
-    pub colors: BTreeMap<String, u32>,
+    pub colors: Arc<BTreeMap<String, u32>>,
     pub palette: Palette,
-    pub font: String,
-    pub signature: String,
+    pub font: SharedString,
+    pub signature: u64,
+    colors_stamp: Option<(SystemTime, u64)>,
+    fonts_stamp: Option<(SystemTime, u64)>,
 }
 
 impl Global for Theme {}
@@ -72,44 +94,76 @@ impl Theme {
         let state = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/state"));
-        let text = std::fs::read_to_string(state.join("omarchy/current/theme/colors.toml"))
-            .or_else(|_| std::fs::read_to_string(config.join("omarchy/current/theme/colors.toml")))
-            .unwrap_or_default();
-        let signature =
-            std::fs::read_to_string(config.join("fontconfig/fonts.conf")).unwrap_or_default();
-        let font = if let Some(p) = previous.filter(|p| p.signature == signature) {
-            p.font.clone()
+        let state_colors = state.join("omarchy/current/theme/colors.toml");
+        let config_colors = config.join("omarchy/current/theme/colors.toml");
+        let colors_path = if state_colors.exists() {
+            state_colors
         } else {
-            Command::new("fc-match")
-                .args(["monospace", "-f", "%{family}"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .split(',')
-                        .next()
-                        .unwrap_or("monospace")
-                        .trim()
-                        .to_string()
-                })
-                .filter(|f| !f.is_empty())
-                .unwrap_or_else(|| "monospace".into())
+            config_colors
         };
-        let colors: BTreeMap<String, u32> = text
-            .lines()
-            .filter_map(|l| {
-                let (k, v) = l.split_once('=')?;
-                let v = v.trim().trim_matches('"').strip_prefix('#')?;
-                Some((k.trim().to_string(), u32::from_str_radix(v, 16).ok()?))
-            })
-            .collect();
-        let palette = Palette::from_colors(&colors);
+        let fonts_path = config.join("fontconfig/fonts.conf");
+        let colors_stamp = file_stamp(&colors_path);
+        let fonts_stamp = file_stamp(&fonts_path);
+
+        if let Some(prev) = previous {
+            if prev.colors_stamp == colors_stamp && prev.fonts_stamp == fonts_stamp {
+                return prev.clone();
+            }
+        }
+
+        let (signature, font) = if let Some(prev) = previous.filter(|p| p.fonts_stamp == fonts_stamp) {
+            (prev.signature, prev.font.clone())
+        } else {
+            let sig_text = std::fs::read_to_string(&fonts_path).unwrap_or_default();
+            let signature = fnv1a(sig_text.as_bytes());
+            let font = if let Some(p) = previous.filter(|p| p.signature == signature) {
+                p.font.clone()
+            } else {
+                SharedString::from(
+                    Command::new("fc-match")
+                        .args(["monospace", "-f", "%{family}"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .split(',')
+                                .next()
+                                .unwrap_or("monospace")
+                                .trim()
+                                .to_string()
+                        })
+                        .filter(|f| !f.is_empty())
+                        .unwrap_or_else(|| "monospace".into()),
+                )
+            };
+            (signature, font)
+        };
+
+        let (colors, palette) =
+            if let Some(prev) = previous.filter(|p| p.colors_stamp == colors_stamp) {
+                (prev.colors.clone(), prev.palette)
+            } else {
+                let text = std::fs::read_to_string(&colors_path).unwrap_or_default();
+                let colors: BTreeMap<String, u32> = text
+                    .lines()
+                    .filter_map(|l| {
+                        let (k, v) = l.split_once('=')?;
+                        let v = v.trim().trim_matches('"').strip_prefix('#')?;
+                        Some((k.trim().to_string(), u32::from_str_radix(v, 16).ok()?))
+                    })
+                    .collect();
+                let palette = Palette::from_colors(&colors);
+                (Arc::new(colors), palette)
+            };
+
         Self {
             colors,
             palette,
             font,
             signature,
+            colors_stamp,
+            fonts_stamp,
         }
     }
 

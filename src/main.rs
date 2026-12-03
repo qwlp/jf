@@ -5,6 +5,7 @@ mod dock_ui;
 mod example_targets;
 mod file_picker;
 mod fuzzy;
+mod history;
 mod inspection;
 mod jdk;
 use disasm::{Listing, Location};
@@ -19,6 +20,7 @@ mod icons;
 mod smoke;
 mod theme;
 mod ui;
+mod visualizer;
 use theme::Theme;
 mod input;
 use backend::{Reply, Session};
@@ -26,8 +28,8 @@ use gpui::{div, prelude::*, px, *};
 
 use input::TextInput;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::mpsc,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, mpsc},
     time::Duration,
 };
 actions!(
@@ -35,6 +37,7 @@ actions!(
     [
         Continue,
         StepOver,
+        StepBack,
         StepInto,
         StepOut,
         StepOutLoop,
@@ -72,10 +75,11 @@ pub(crate) enum LaunchMode {
 #[derive(Clone)]
 pub(crate) struct SourceBuffer {
     pub path: String,
+    pub canonical_path: Option<std::path::PathBuf>,
     pub class: String,
     pub source: String,
-    pub lines: Vec<SharedString>,
-    pub highlights: Vec<Vec<(std::ops::Range<usize>, &'static str)>>,
+    pub lines: Arc<Vec<SharedString>>,
+    pub highlights: Arc<Vec<Vec<(std::ops::Range<usize>, &'static str)>>>,
     pub scroll_y: f32,
 }
 struct Debugger {
@@ -129,7 +133,7 @@ struct Debugger {
     selected_frame: usize,
     pause_generation: usize,
     console_open: bool,
-    console_scroll: ScrollHandle,
+    console_scroll: UniformListScrollHandle,
     console_history: Vec<String>,
     console_history_index: Option<usize>,
     output_unread: bool,
@@ -142,8 +146,9 @@ struct Debugger {
     goto_input: Entity<TextInput>,
     inspection_scroll: UniformListScrollHandle,
     step_started: Option<std::time::Instant>,
-    source_lines: Vec<SharedString>,
-    source_highlights: Vec<Vec<(std::ops::Range<usize>, &'static str)>>,
+    launch_generation: u64,
+    source_lines: Arc<Vec<SharedString>>,
+    source_highlights: Arc<Vec<Vec<(std::ops::Range<usize>, &'static str)>>>,
     bytecode_lines: Vec<SharedString>,
     editor_scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -161,11 +166,15 @@ struct Debugger {
     fields: Vec<Entity<TextInput>>,
     session: Option<Session>,
     log: String,
-    log_lines: Vec<SharedString>,
+    log_lines: VecDeque<SharedString>,
     panels: BTreeMap<String, String>,
     tab: String,
     watches: Vec<String>,
     inspection: inspection::State,
+    visualizer: visualizer::State,
+    history: history::History,
+    attached_session: bool,
+    temp_relaunch_bp: Option<String>,
     java_thread: String,
     java_stack: Vec<backend::Frame>,
     java_threads: Vec<backend::JavaThread>,
@@ -202,8 +211,13 @@ impl Debugger {
             loop {
                 let sleep_ms = this
                     .update(cx, |this, cx| {
-                        let mut changed = this.poll();
-                        changed |= this.advance_motion();
+                        let changed = this.poll();
+                        if !this.value_changes.is_empty() {
+                            let now = std::time::Instant::now();
+                            this.value_changes.retain(|_, start| {
+                                now.duration_since(*start) < Duration::from_millis(650)
+                            });
+                        }
                         if !this.theme_loading
                             && this.theme_checked.elapsed() > Duration::from_secs(2)
                         {
@@ -230,9 +244,7 @@ impl Debugger {
                         if changed {
                             cx.notify();
                         }
-                        if this.has_active_motion() {
-                            8
-                        } else if this.step_started.is_some() || this.native.pending_step {
+                        if this.step_started.is_some() || this.native.pending_step {
                             4
                         } else if this.session.is_some()
                             || this.native.session.is_some()
@@ -380,7 +392,10 @@ impl Debugger {
         }
 
         let (source_lines, source_highlights) = tokenize_java_source(&initial_source);
+        let source_lines = Arc::new(source_lines);
+        let source_highlights = Arc::new(source_highlights);
         let initial_buffer = SourceBuffer {
+            canonical_path: std::path::Path::new(&initial_path).canonicalize().ok(),
             path: initial_path.clone(),
             class: initial_class.clone(),
             source: initial_source.clone(),
@@ -446,7 +461,7 @@ impl Debugger {
             selected_frame: 1,
             pause_generation: 0,
             console_open: true,
-            console_scroll: ScrollHandle::new(),
+            console_scroll: UniformListScrollHandle::new(),
             console_history: Vec::new(),
             console_history_index: None,
             output_unread: false,
@@ -459,6 +474,7 @@ impl Debugger {
             goto_input,
             inspection_scroll: UniformListScrollHandle::new(),
             step_started: None,
+            launch_generation: 0,
             source_lines,
             source_highlights,
             bytecode_lines: vec!["Click Disassemble to inspect JVM bytecode.".into()],
@@ -473,7 +489,7 @@ impl Debugger {
             source_class: initial_class,
             source_path: initial_path.clone(),
             current_line: None,
-            status: format!("{initial_main_class} · ready"),
+            status: format!("{initial_main_class} ready"),
             setup: false,
             fields: vec![
                 cx.new(|cx| TextInput::new(&initial_classpath, cx).with_placeholder("Classpath…")),
@@ -496,6 +512,10 @@ impl Debugger {
             tab: "Source".into(),
             watches: vec![],
             inspection: inspection::State::default(),
+            visualizer: visualizer::State::default(),
+            history: history::History::default(),
+            attached_session: false,
+            temp_relaunch_bp: None,
             java_thread: "main".into(),
             java_stack: vec![],
             java_threads: vec![],
@@ -543,13 +563,13 @@ impl Debugger {
         self.nav_index = self.nav_history.len().saturating_sub(1);
     }
     fn find_open_file(&self, path: &str) -> Option<usize> {
-        let target_canon = std::path::Path::new(path).canonicalize().ok();
-        self.open_files.iter().position(|b| {
-            b.path == path
-                || target_canon
-                    .as_ref()
-                    .is_some_and(|c| std::path::Path::new(&b.path).canonicalize().ok().as_ref() == Some(c))
-        })
+        if let Some(pos) = self.open_files.iter().position(|b| b.path == path) {
+            return Some(pos);
+        }
+        let target_canon = std::path::Path::new(path).canonicalize().ok()?;
+        self.open_files
+            .iter()
+            .position(|b| b.canonical_path.as_ref() == Some(&target_canon))
     }
     pub(crate) fn open_or_activate_buffer(
         &mut self,
@@ -561,25 +581,40 @@ impl Debugger {
         self.save_active_scroll();
         if let Some(idx) = self.find_open_file(&path) {
             self.active_file = idx;
-            let (lines, highlights) = tokenize_java_source(&source);
+            let unchanged = self.open_files[idx].source == source;
+            let (lines, highlights) = if unchanged {
+                (
+                    self.open_files[idx].lines.clone(),
+                    self.open_files[idx].highlights.clone(),
+                )
+            } else {
+                let (l, h) = tokenize_java_source(&source);
+                (Arc::new(l), Arc::new(h))
+            };
             let buf = &mut self.open_files[idx];
-            buf.path = path.clone();
-            buf.class = class.clone();
-            buf.source = source.clone();
-            buf.lines = lines.clone();
-            buf.highlights = highlights.clone();
-            self.source_path = path.clone();
-            self.source_class = class;
-            self.source = source;
+            if !unchanged {
+                buf.path = path.clone();
+                buf.class = class.clone();
+                buf.source = source.clone();
+                buf.lines = lines.clone();
+                buf.highlights = highlights.clone();
+            }
+            self.source_path = buf.path.clone();
+            self.source_class = buf.class.clone();
+            self.source = buf.source.clone();
             self.source_lines = lines;
             self.source_highlights = highlights;
             self.search_matches.clear();
             self.search_cursor = 0;
             self.restore_active_scroll();
         } else {
-            let (lines, highlights) = tokenize_java_source(&source);
+            let (l, h) = tokenize_java_source(&source);
+            let lines = Arc::new(l);
+            let highlights = Arc::new(h);
+            let canonical_path = std::path::Path::new(&path).canonicalize().ok();
             self.open_files.push(SourceBuffer {
                 path: path.clone(),
+                canonical_path,
                 class: class.clone(),
                 source: source.clone(),
                 lines: lines.clone(),
@@ -660,7 +695,7 @@ impl Debugger {
             }
             Err(error) => {
                 self.output_unread = true;
-                self.status = "Compilation failed · see Output".into();
+                self.status = "Compilation failed (see Output)".into();
                 self.append_log(&format!("\n{error}\n"));
                 false
             }
@@ -728,7 +763,7 @@ impl Debugger {
         self.current_location = None;
         self.bytecode_row = None;
         self.request_disassembly(&target.main_class);
-        self.status = format!("{} · ready", target.main_class);
+        self.status = format!("{} ready", target.main_class);
         self.persist_session(cx);
     }
     pub(crate) fn switch_source_tab(&mut self, index: usize, record_nav: bool, cx: &mut App) {
@@ -807,6 +842,10 @@ impl Debugger {
         self.open_source(cx);
     }
     pub(crate) fn append_log(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let had_trailing_newline = self.log.is_empty() || self.log.ends_with('\n');
         self.log.push_str(text);
         if self.log.len() > 200_000 {
             let mut offset = self.log.len() - 150_000;
@@ -815,17 +854,34 @@ impl Debugger {
             }
             self.log.drain(..offset);
         }
-        self.log_lines = self
-            .log
-            .lines()
-            .rev()
-            .take(200)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|l| SharedString::from(l.to_owned()))
-            .collect();
-        self.console_scroll.scroll_to_bottom();
+        let mut pieces = text.split('\n').peekable();
+        if !had_trailing_newline {
+            if let Some(first) = pieces.next() {
+                if let Some(last) = self.log_lines.back_mut() {
+                    let mut combined = String::with_capacity(last.len() + first.len());
+                    combined.push_str(last.as_ref());
+                    combined.push_str(first.trim_end_matches('\r'));
+                    *last = SharedString::from(combined);
+                } else {
+                    self.log_lines
+                        .push_back(SharedString::from(first.trim_end_matches('\r').to_owned()));
+                }
+            }
+        }
+        while let Some(part) = pieces.next() {
+            if part.is_empty() && pieces.peek().is_none() {
+                break;
+            }
+            self.log_lines
+                .push_back(SharedString::from(part.trim_end_matches('\r').to_owned()));
+        }
+        while self.log_lines.len() > 500 {
+            self.log_lines.pop_front();
+        }
+        if let Some(last) = self.log_lines.len().checked_sub(1) {
+            self.console_scroll
+                .scroll_to_item(last, ScrollStrategy::Bottom);
+        }
     }
     pub(crate) fn effective_launch_is_java(&self) -> bool {
         match self.launch_mode {
@@ -884,6 +940,7 @@ impl Debugger {
             || cmd.starts_with("until ")
         {
             self.inspection.invalidate();
+            self.visualizer.invalidate();
         }
         if let Some(s) = &self.session {
             s.send(cmd);
@@ -914,6 +971,22 @@ impl Debugger {
         }
         let changed = self.poll_native() || !replies.is_empty();
         for r in replies {
+            if r.command == "@visualize" {
+                match serde_json::from_str::<visualizer::VizResponse>(&r.text) {
+                    Ok(response) => {
+                        let response_epoch = response.epoch;
+                        self.visualizer.apply(response);
+                        self.sync_live_history_visualizer();
+                        if response_epoch == self.inspection.epoch {
+                            self.request_visualize_inactive_next();
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!("Invalid visualizer response: {error}");
+                    }
+                }
+                continue;
+            }
             if r.command == "@inspect" {
                 match serde_json::from_str::<inspection::Response>(&r.text) {
                     Ok(response) => {
@@ -936,7 +1009,12 @@ impl Debugger {
                                         .insert(name.into(), std::time::Instant::now());
                                 }
                             }
+                            self.visualizer.on_new_epoch(self.inspection.epoch);
+                            if self.layout.root.is_visible(dock::Tab::Visualizer) {
+                                self.request_visualize_active();
+                            }
                         }
+                        self.sync_live_history_inspection();
                         for id in requests {
                             self.request_value_children(&id, 0);
                         }
@@ -1009,11 +1087,22 @@ impl Debugger {
                     self.apply_location(location);
                 }
                 if state.kind == "paused" {
+                    if let Some(bp) = self.temp_relaunch_bp.take() {
+                        if !self.breakpoints.contains(&bp) {
+                            self.send(&format!("clear {bp}"));
+                        }
+                        for user_bp in self.breakpoints.clone() {
+                            if user_bp != bp {
+                                self.send(&format!("stop at {user_bp}"));
+                            }
+                        }
+                    }
                     self.pause_generation += 1;
                     self.status = match self.step_started.take() {
-                        Some(t) => format!("Paused · {} ms", t.elapsed().as_millis()),
+                        Some(t) => format!("Paused ({} ms)", t.elapsed().as_millis()),
                         None => "Paused".into(),
                     };
+                    self.record_stop_snapshot();
                     self.inspect("threads");
                 }
                 self.request_value_snapshot();
@@ -1030,15 +1119,20 @@ impl Debugger {
             }
             "running" => {
                 self.inspection.invalidate();
+            self.visualizer.invalidate();
                 self.status = "Running".into();
             }
             "error" => {
                 self.step_started = None;
+                if self.current_line.is_some() {
+                    self.inspection.stale = false;
+                }
                 self.output_unread = true;
-                self.status = "Debugger reported an error · see Console".into();
+                self.status = "Debugger reported an error (see Console)".into();
             }
             "exited" => {
                 self.inspection.invalidate();
+            self.visualizer.invalidate();
                 self.session = None;
                 self.confirmed.clear();
                 self.status = "Application finished".into();
@@ -1050,16 +1144,18 @@ impl Debugger {
             _ => {}
         }
     }
-    fn launch(&mut self, attach: bool, cx: &App) {
+    fn launch(&mut self, attach: bool, cx: &mut Context<Self>) {
         let classpath = self.value(0, cx);
         let source_path = self.value(1, cx);
         let target = self.value(2, cx);
         let program_args = session_state::split_program_args(&self.value(8, cx));
+        let active_source = (!self.source_path.is_empty()).then(|| std::path::PathBuf::from(&self.source_path));
         self.persist_session(cx);
-        if !attach && !self.compile_target_if_needed(&classpath, &source_path, &target, 17) {
-            return;
-        }
+        self.launch_generation = self.launch_generation.wrapping_add(1);
+        let generation = self.launch_generation;
         self.inspection = inspection::State::default();
+        self.history.clear();
+        self.attached_session = attach;
         self.java_thread = "main".into();
         self.java_stack.clear();
         self.java_threads.clear();
@@ -1081,34 +1177,108 @@ impl Debugger {
             self.listing = Listing::default();
         }
         self.disasm_classpath = classpath.clone();
-        let class = if attach {
+        self.session = None;
+        self.step_started = None;
+        self.panels.clear();
+        self.confirmed.clear();
+        self.current_line = None;
+        self.status = if attach {
+            "Connecting debugger…".into()
+        } else {
+            "Compiling & starting debugger…".into()
+        };
+        let bg = cx.background_executor().clone();
+        let class_for_disasm = if attach {
             self.source_class.clone()
         } else {
             target.clone()
         };
-        self.request_disassembly(&class);
-        self.session = None;
-        self.step_started = None;
-        match Session::start_with_args(&classpath, &source_path, &target, attach, &program_args) {
-            Ok(s) => {
-                self.panels.clear();
-                self.confirmed.clear();
-                self.current_line = None;
-                self.status = "Starting debugger…".into();
-                self.session = Some(s);
-                for bp in self.breakpoints.clone() {
-                    self.send(&format!("stop at {bp}"));
+        cx.spawn(async move |this, cx| {
+            let outcome = bg
+                .spawn(async move {
+                    let compile = if attach {
+                        Ok(session_state::CompileOutcome::Skipped)
+                    } else {
+                        session_state::ensure_compiled(
+                            &classpath,
+                            &source_path,
+                            &target,
+                            active_source.as_deref(),
+                            17,
+                        )
+                    };
+                    match compile {
+                        Ok(compiled) => {
+                            let session = Session::start_with_args(
+                                &classpath,
+                                &source_path,
+                                &target,
+                                attach,
+                                &program_args,
+                            );
+                            Ok((compiled, session, target))
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.launch_generation != generation {
+                    return;
                 }
-                if !attach {
-                    self.send("run");
+                match outcome {
+                    Ok((compiled, session_res, target_name)) => {
+                        if let session_state::CompileOutcome::Compiled {
+                            source,
+                            out_dir,
+                            jdk_version,
+                        } = compiled
+                        {
+                            this.append_log(&format!(
+                                "\nCompiled {} with javac -g (Java {jdk_version}) → {}\n",
+                                source.display(),
+                                out_dir.display()
+                            ));
+                            this.disasm_cache.remove(&target_name);
+                            this.disasm_class.clear();
+                        }
+                        this.request_disassembly(&class_for_disasm);
+                        match session_res {
+                            Ok(s) => {
+                                this.status = "Starting debugger…".into();
+                                this.session = Some(s);
+                                if let Some(bp) = this.temp_relaunch_bp.clone() {
+                                    // During a rewind/run-to-line launch, only arm the target
+                                    // breakpoint until we land there so earlier user breakpoints
+                                    // don't intercept the rewind.
+                                    this.send(&format!("stop at {bp}"));
+                                } else {
+                                    for bp in this.breakpoints.clone() {
+                                        this.send(&format!("stop at {bp}"));
+                                    }
+                                }
+                                if !attach {
+                                    this.send("run");
+                                }
+                                this.append_log("\nDebugger connected. Starting target…\n");
+                            }
+                            Err(e) => {
+                                this.output_unread = true;
+                                this.status = "Debugger start failed (see Output)".into();
+                                this.append_log(&format!("\n{e}\n"));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.output_unread = true;
+                        this.status = "Compilation failed (see Output)".into();
+                        this.append_log(&format!("\n{error}\n"));
+                    }
                 }
-                self.append_log("\nDebugger connected. Starting target…\n");
-            }
-            Err(e) => {
-                self.output_unread = true;
-                self.append_log(&format!("\n{e}\n"));
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn source_breakpoint_status(&self, breakpoint: &str) -> (&'static str, &'static str) {
         if self.native.session.is_some() {
@@ -1136,8 +1306,106 @@ impl Debugger {
             ("Enabled", "red")
         }
     }
-    pub(crate) fn run_to_line(&mut self, line: usize) {
+    fn record_stop_snapshot(&mut self) {
+        self.history.push(history::StopSnapshot {
+            location: self.current_location.clone(),
+            source_class: self.source_class.clone(),
+            current_line: self.current_line,
+            java_thread: self.java_thread.clone(),
+            selected_frame: self.selected_frame,
+            java_stack: self.java_stack.clone(),
+            locals: self.inspection.locals.clone(),
+            watches: self.inspection.watches.clone(),
+            children: self.inspection.children.clone(),
+            changed: self.inspection.changed.clone(),
+            viz_snapshots: self.visualizer.snapshots.clone(),
+        });
+    }
+    fn sync_live_history_inspection(&mut self) {
+        if self.history.is_replaying() {
+            return;
+        }
+        if let Some(latest) = self.history.latest_mut() {
+            latest.locals = self.inspection.locals.clone();
+            latest.watches = self.inspection.watches.clone();
+            latest.children = self.inspection.children.clone();
+            latest.changed = self.inspection.changed.clone();
+        }
+    }
+    fn sync_live_history_visualizer(&mut self) {
+        if self.history.is_replaying() {
+            return;
+        }
+        if let Some(latest) = self.history.latest_mut() {
+            latest.viz_snapshots = self.visualizer.snapshots.clone();
+        }
+    }
+    fn apply_history_snapshot(&mut self, idx: usize) {
+        let Some(snap) = self.history.get(idx).cloned() else {
+            return;
+        };
+        let prev_viz = idx
+            .checked_sub(1)
+            .and_then(|p| self.history.get(p))
+            .map(|p| p.viz_snapshots.clone())
+            .unwrap_or_default();
+        self.java_thread = snap.java_thread;
+        self.selected_frame = snap.selected_frame;
+        self.java_stack = snap.java_stack;
+        if let Some(loc) = snap.location {
+            self.apply_location(loc);
+        } else {
+            self.current_line = snap.current_line;
+        }
+        self.inspection.locals = snap.locals;
+        self.inspection.watches = snap.watches;
+        self.inspection.children = snap.children;
+        self.inspection.changed = snap.changed;
+        self.inspection.stale = false;
+        self.inspection.loading = false;
+        self.visualizer.previous = prev_viz;
+        self.visualizer.snapshots = snap.viz_snapshots;
+        if let Some((pos, total)) = self.history.position() {
+            if self.history.is_replaying() {
+                let loc_label = snap
+                    .current_line
+                    .map(|l| format!(" ({}:{l})", snap.source_class))
+                    .unwrap_or_default();
+                self.status = format!("History {pos}/{total}{loc_label}");
+            } else {
+                self.status = "Paused (live)".into();
+            }
+        }
+    }
+    fn step_back(&mut self) {
+        if let Some(idx) = self.history.step_back() {
+            self.apply_history_snapshot(idx);
+        } else {
+            self.status = "At earliest recorded step".into();
+        }
+    }
+    fn jump_to_live_history(&mut self) {
+        if self.history.jump_to_live() {
+            if let Some(last) = self.history.len().checked_sub(1) {
+                self.apply_history_snapshot(last);
+            }
+        }
+    }
+    pub(crate) fn run_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         if self.session.is_none() {
+            if self.native.session.is_some() {
+                self.status = "Alt+Click run-to-line is available in Java sessions".into();
+                return;
+            }
+            if !self.source_class.is_empty() {
+                self.sync_target_for_active_source(false, false, cx);
+                let bp = format!("{}:{line}", self.source_class);
+                self.temp_relaunch_bp = Some(bp);
+                self.launch_mode = LaunchMode::Java;
+                self.status = format!("Launching to {}:{}…", self.source_class, line);
+                self.launch(false, cx);
+                return;
+            }
             self.status = "Start and pause a Java session to run to line".into();
             return;
         }
@@ -1148,8 +1416,45 @@ impl Debugger {
         if self.step_started.is_some() {
             return;
         }
+        let same_class = self.current_location.as_ref().is_some_and(|loc| {
+            let outer = loc.class.split('$').next().unwrap_or(&loc.class);
+            outer == self.source_class || loc.class == self.source_class
+        });
+        if !self.history.is_replaying() && same_class && self.current_line == Some(line) {
+            self.status = format!("Already at {}:{}", self.source_class, line);
+            return;
+        }
+        // If browsing history and Alt+Clicking a later line already in history, jump forward in history.
+        if self.history.is_replaying() && same_class && self.current_line.is_some_and(|cur| line > cur) {
+            if let Some(idx) = self.history.find_forward(&self.source_class, line) {
+                if let Some(target) = self.history.jump_to(idx) {
+                    self.apply_history_snapshot(target);
+                    return;
+                }
+            }
+        }
+        // Backwards Alt+Click (only when clicking an earlier line in the same class, or already replaying history).
+        if (same_class && self.current_line.is_some_and(|cur| line < cur)) || self.history.is_replaying() {
+            if let Some(idx) = self.history.find_backward(&self.source_class, line) {
+                if let Some(target) = self.history.jump_to(idx) {
+                    self.apply_history_snapshot(target);
+                    return;
+                }
+            }
+            // If the earlier line in the same class was never visited in history, relaunch and stop at that line.
+            if same_class && self.current_line.is_some_and(|cur| line < cur) && !self.attached_session {
+                let bp = format!("{}:{line}", self.source_class);
+                self.temp_relaunch_bp = Some(bp);
+                self.status = format!("Rewinding to {}:{}…", self.source_class, line);
+                self.launch(false, cx);
+                return;
+            }
+        }
+        // Forward run-to-line: return to live frontier first if replaying history.
+        if self.history.is_replaying() {
+            self.jump_to_live_history();
+        }
         self.step_started = Some(std::time::Instant::now());
-        self.inspection.invalidate();
         self.status = format!("Running to {}:{}…", self.source_class, line);
         self.send(&format!("until {}:{line}", self.source_class));
     }
@@ -1180,7 +1485,7 @@ impl Debugger {
                 let class = source_class(&path, &source);
                 self.open_or_activate_buffer(path, class, source, true);
                 self.tab = "Source".into();
-                self.status = format!("Source loaded · target: {}", self.value(2, cx));
+                self.status = format!("Source loaded: {}", self.value(2, cx));
                 self.sync_target_for_active_source(true, false, cx);
             }
             Err(e) => {
@@ -1188,7 +1493,7 @@ impl Debugger {
             }
         }
     }
-    fn launch_default(&mut self, cx: &mut App) {
+    fn launch_default(&mut self, cx: &mut Context<Self>) {
         if self.effective_launch_is_java() {
             self.launch(false, cx);
         } else {
@@ -1242,7 +1547,9 @@ impl Debugger {
             }
             "attach" => self.launch(true, cx),
             "end" => {
+                self.launch_generation = self.launch_generation.wrapping_add(1);
                 self.inspection.invalidate();
+            self.visualizer.invalidate();
                 self.reset_motion();
                 self.native = native::View::default();
                 self.session = None;
@@ -1321,8 +1628,22 @@ impl Debugger {
                     self.request_value_snapshot();
                 }
             }
+            "step-back" => self.step_back(),
+            "history-live" => self.jump_to_live_history(),
             "cont" if self.session.is_none() => self.launch_default(cx),
             cmd => {
+                if cmd == "next" && self.history.is_replaying() {
+                    if let Some(step) = self.history.step_forward() {
+                        let idx = step.unwrap_or_else(|| self.history.len().saturating_sub(1));
+                        self.apply_history_snapshot(idx);
+                    }
+                    return;
+                }
+                if ["cont", "next", "step", "step up", "stepi", "step out-loop"].contains(&cmd)
+                    && self.history.is_replaying()
+                {
+                    self.jump_to_live_history();
+                }
                 if ["next", "step", "step up", "stepi", "step out-loop"].contains(&cmd)
                     && self.current_line.is_none()
                 {
@@ -1335,6 +1656,7 @@ impl Debugger {
                     }
                     self.step_started = Some(std::time::Instant::now());
                     self.inspection.invalidate();
+            self.visualizer.invalidate();
                     self.status = if cmd == "cont" {
                         "Running"
                     } else if cmd == "step out-loop" {
@@ -1357,30 +1679,32 @@ impl Debugger {
     ) -> impl IntoElement {
         let tip = match action {
             "next" if self.native.session.is_some() => {
-                "Next native instruction (step over calls) · F10"
+                "Next native instruction, step over calls (F10)"
             }
             "step" | "stepi" if self.native.session.is_some() => {
-                "Step one native CPU instruction · F11 / Ctrl+F11"
+                "Step one native CPU instruction (F11 / Ctrl+F11)"
             }
             "step up" if self.native.session.is_some() => {
-                "Run back to compiled Java code · Alt F11"
+                "Run back to compiled Java code (Alt F11)"
             }
-            "cont" if self.native.session.is_some() => "Continue native execution · F5",
+            "cont" if self.native.session.is_some() => "Continue native execution (F5)",
             "native-launch" => "Start or restart native instruction debugging",
             "java-launch" => "Start Java debugging with source breakpoints, locals, and watches",
             "native-pane" => "Show native JIT assembly",
 
             "cont" if self.session.is_none() && !self.breakpoints.is_empty() => {
-                "Run to selected source breakpoints in Java mode · F5"
+                "Run to selected source breakpoints in Java mode (F5)"
             }
-            "cont" => "Run / Continue · F5",
-            "suspend" => "Pause · F6",
+            "cont" => "Run / Continue (F5)",
+            "suspend" => "Pause (F6)",
             "end" => "End debug session",
-            "next" => "Step over · F10",
-            "step" => "Step into · F11",
-            "step up" => "Step out · Shift+F11",
-            "step out-loop" => "Step out of enclosing loop · Alt+F10",
-            "stepi" => "Step one JVM bytecode instruction · Ctrl+F11",
+            "step-back" => "Step back in history (Shift+F10)",
+            "next" if self.history.is_replaying() => "Step forward in history (F10)",
+            "next" => "Step over (F10)",
+            "step" => "Step into (F11)",
+            "step up" => "Step out (Shift+F11)",
+            "step out-loop" => "Step out of enclosing loop (Alt+F10)",
+            "stepi" => "Step one JVM bytecode instruction (Ctrl+F11)",
             "console" => "Open debug console",
             "attach" => "Attach to a running JVM",
             "target-run" => "Compile if needed and launch target",
@@ -1405,7 +1729,9 @@ impl Debugger {
         .to_owned();
         let theme = self.theme.clone();
         let stepping = ["next", "step", "step up", "stepi", "step out-loop"].contains(&action);
-        let disabled = if self.native.session.is_some() {
+        let disabled = if action == "step-back" {
+            !self.history.can_step_back() || self.native.session.is_some()
+        } else if self.native.session.is_some() {
             action == "step out-loop"
                 || ((stepping || action == "cont" || action == "refresh") && !self.native.paused)
         } else {
@@ -1760,6 +2086,7 @@ fn main() {
                 KeyBinding::new("down", ConsoleHistoryNext, None),
                 KeyBinding::new("f5", Continue, None),
                 KeyBinding::new("f10", StepOver, None),
+                KeyBinding::new("shift-f10", StepBack, None),
                 KeyBinding::new("alt-f10", StepOutLoop, None),
                 KeyBinding::new("f11", StepInto, None),
                 KeyBinding::new("ctrl-f11", StepInstruction, None),

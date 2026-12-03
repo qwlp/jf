@@ -49,6 +49,7 @@ fn children(session: &Session, id: &str, start: usize) -> Response {
             id: id.into(),
             start,
             watches: None,
+            visualize: false,
         },
     )
 }
@@ -116,6 +117,7 @@ public class InspectorProbe {
                 "person.toString()".into(),
                 "list[2].name".into(),
             ]),
+            visualize: false,
         },
     );
     assert!(
@@ -246,6 +248,7 @@ public class InspectorProbe {
             id: String::new(),
             start: 0,
             watches: Some(vec!["person.age".into(), "sideEffects".into()]),
+            visualize: false,
         },
     );
     assert_eq!(snapshot.watches[0].summary, "38");
@@ -264,6 +267,7 @@ public class InspectorProbe {
             id: String::new(),
             start: 0,
             watches: Some(vec!["parameter.age".into()]),
+            visualize: false,
         },
     );
     assert_eq!(callee.watches[0].summary, "38");
@@ -276,6 +280,7 @@ public class InspectorProbe {
             id: String::new(),
             start: 0,
             watches: Some(vec!["person.age".into()]),
+            visualize: false,
         },
     );
     assert_eq!(caller.watches[0].summary, "38");

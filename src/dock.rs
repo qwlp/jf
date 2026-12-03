@@ -5,6 +5,7 @@ pub enum Tab {
     Source,
     Disassembly,
     NativeAssembly,
+    Visualizer,
     Targets,
     Watch,
     Locals,
@@ -14,10 +15,11 @@ pub enum Tab {
     Threads,
 }
 impl Tab {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Source,
         Self::Disassembly,
         Self::NativeAssembly,
+        Self::Visualizer,
         Self::Targets,
         Self::Watch,
         Self::Locals,
@@ -31,6 +33,7 @@ impl Tab {
             Self::Source => "Source",
             Self::Disassembly => "Disassembly",
             Self::NativeAssembly => "Native Assembly",
+            Self::Visualizer => "Visualizer",
             Self::Targets => "Targets",
             Self::Watch => "Watch",
             Self::Locals => "Locals",
@@ -107,7 +110,7 @@ impl Default for Layout {
                     Axis::Vertical,
                     0.64,
                     pane(3, vec![Source]),
-                    pane(4, vec![Disassembly, NativeAssembly]),
+                    pane(4, vec![Disassembly, NativeAssembly, Visualizer]),
                 ),
                 split(
                     5,
@@ -149,6 +152,12 @@ impl Node {
             Self::Split { first, second, .. } => {
                 first.pane_for(tab).or_else(|| second.pane_for(tab))
             }
+        }
+    }
+    pub(super) fn is_visible(&self, tab: Tab) -> bool {
+        match self {
+            Self::Pane { active, .. } => *active == tab,
+            Self::Split { first, second, .. } => first.is_visible(tab) || second.is_visible(tab),
         }
     }
     fn remove(self, tab: Tab) -> Option<Self> {
@@ -290,6 +299,9 @@ impl Layout {
         }
     }
     pub fn resize(&mut self, id: u64, ratio: f32) {
+        if !ratio.is_finite() {
+            return;
+        }
         if let Some(Node::Split { ratio: value, .. }) = self.root.pane_mut(id) {
             *value = ratio.clamp(0.10, 0.90);
         }
@@ -333,11 +345,18 @@ impl Layout {
         match std::fs::read(path) {
             Ok(bytes) => {
                 let mut layout: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                // Older layouts predate the native pane. Preserve their split/tab arrangement.
+                // Older layouts predate the native or visualizer panes. Preserve their split/tab arrangement.
                 if layout.root.pane_for(Tab::NativeAssembly).is_none() {
                     if let Some(id) = layout.root.pane_for(Tab::Disassembly) {
                         if let Some(Node::Pane { tabs, .. }) = layout.root.pane_mut(id) {
                             tabs.push(Tab::NativeAssembly);
+                        }
+                    }
+                }
+                if layout.root.pane_for(Tab::Visualizer).is_none() {
+                    if let Some(id) = layout.root.pane_for(Tab::Disassembly) {
+                        if let Some(Node::Pane { tabs, .. }) = layout.root.pane_mut(id) {
+                            tabs.push(Tab::Visualizer);
                         }
                     }
                 }

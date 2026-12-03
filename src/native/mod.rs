@@ -8,7 +8,6 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs,
-    io::BufReader,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -58,10 +57,11 @@ impl CompiledMethod {
         address >= self.address && address - self.address < self.size
     }
     pub fn location(&self, address: u64) -> Option<&Mapping> {
-        if !self.contains(address) {
+        if !self.contains(address) || self.mappings.is_empty() {
             return None;
         }
-        self.mappings.iter().rev().find(|m| m.address <= address)
+        let idx = self.mappings.partition_point(|m| m.address <= address);
+        idx.checked_sub(1).map(|i| &self.mappings[i])
     }
     pub fn label(&self) -> String {
         format!(
@@ -168,6 +168,29 @@ impl Drop for Session {
     }
 }
 
+fn native_cache_key(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for &b in *part {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn native_cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("jf/native");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache/jf/native");
+    }
+    std::env::temp_dir().join("jf-native-cache")
+}
+
 struct Workspace(PathBuf);
 impl Workspace {
     fn new() -> Result<Self, String> {
@@ -185,6 +208,7 @@ impl Workspace {
         Ok(Self(path))
     }
     fn agent(&self, java: &Path) -> Result<PathBuf, String> {
+        const AGENT_SRC: &str = include_str!("../../native/jit_agent.c");
         let home = java
             .parent()
             .and_then(Path::parent)
@@ -196,11 +220,17 @@ impl Workspace {
                 include.display()
             ));
         }
+        let key = native_cache_key(&[home.to_string_lossy().as_bytes(), AGENT_SRC.as_bytes()]);
+        let cache_dir = native_cache_dir().join(format!("agent-{key:016x}"));
+        let cached_lib = cache_dir.join("libjf_jit.so");
+        if cached_lib.is_file() {
+            return Ok(cached_lib);
+        }
         let source = self.0.join("jit_agent.c");
         let library = self.0.join("libjf_jit.so");
-        fs::write(&source, include_str!("../../native/jit_agent.c")).map_err(|e| e.to_string())?;
+        fs::write(&source, AGENT_SRC).map_err(|e| e.to_string())?;
         let result = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O0", "-g", "-Wall", "-Wextra"])
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra"])
             .arg("-I")
             .arg(&include)
             .arg("-I")
@@ -216,17 +246,34 @@ impl Workspace {
                 String::from_utf8_lossy(&result.stderr)
             ));
         }
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let tmp = cache_dir.join(format!("libjf_jit.so.tmp-{}", std::process::id()));
+            if fs::copy(&library, &tmp).is_ok() && fs::rename(&tmp, &cached_lib).is_ok() {
+                return Ok(cached_lib);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
         Ok(library)
     }
     fn bootstrap(&self, java: &Path) -> Result<PathBuf, String> {
+        const JIT_AGENT_SRC: &str = include_str!("../../native/JfJitAgent.java");
+        const GATE_SRC: &str = include_str!("../../native/JfNativeGate.java");
+        let key = native_cache_key(&[
+            java.to_string_lossy().as_bytes(),
+            JIT_AGENT_SRC.as_bytes(),
+            GATE_SRC.as_bytes(),
+        ]);
+        let cache_dir = native_cache_dir().join(format!("boot-{key:016x}"));
+        let cached_jar = cache_dir.join("jf-native.jar");
+        if cached_jar.is_file() {
+            return Ok(cached_jar);
+        }
         let classes = self.0.join("classes");
         fs::create_dir(&classes).map_err(|e| e.to_string())?;
         let source = self.0.join("JfJitAgent.java");
         let gate = self.0.join("JfNativeGate.java");
-        fs::write(&source, include_str!("../../native/JfJitAgent.java"))
-            .map_err(|e| e.to_string())?;
-        fs::write(&gate, include_str!("../../native/JfNativeGate.java"))
-            .map_err(|e| e.to_string())?;
+        fs::write(&source, JIT_AGENT_SRC).map_err(|e| e.to_string())?;
+        fs::write(&gate, GATE_SRC).map_err(|e| e.to_string())?;
         let result = Command::new(java.with_file_name("javac"))
             .args(["-d"])
             .arg(&classes)
@@ -263,6 +310,13 @@ impl Workspace {
                 String::from_utf8_lossy(&result.stderr)
             ));
         }
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let tmp = cache_dir.join(format!("jf-native.jar.tmp-{}", std::process::id()));
+            if fs::copy(&jar, &tmp).is_ok() && fs::rename(&tmp, &cached_jar).is_ok() {
+                return Ok(cached_jar);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
         Ok(jar)
     }
 }
@@ -281,6 +335,8 @@ fn java_binary() -> Result<PathBuf, String> {
 struct CodeWindow {
     start: u64,
     end: u64,
+    version_id: Option<u64>,
+    cached_instructions: Vec<Instruction>,
     instructions: Vec<u64>,
 }
 impl CodeWindow {

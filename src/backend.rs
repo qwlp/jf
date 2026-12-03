@@ -44,9 +44,9 @@ struct Envelope {
 pub struct Session {
     tx: Sender<(String, bool)>,
     pub rx: Receiver<Reply>,
-    child: Child,
+    child: Option<Child>,
     inspector: Sender<crate::inspection::transport::Request>,
-    _inspector_agent: crate::inspection::transport::Agent,
+    inspector_agent: Option<crate::inspection::transport::Agent>,
 }
 impl Session {
     #[cfg(test)]
@@ -139,7 +139,13 @@ impl Session {
             loop {
                 if pending.is_empty() && background.is_empty() {
                     match work.recv() {
-                        Ok(item) => pending.push_back(item),
+                        Ok(item) => {
+                            if item.1 {
+                                background.push_back(item);
+                            } else {
+                                pending.push_back(item);
+                            }
+                        }
                         Err(_) => return,
                     }
                 }
@@ -174,9 +180,9 @@ impl Session {
         Ok(Self {
             tx,
             rx,
-            child,
+            child: Some(child),
             inspector,
-            _inspector_agent: agent,
+            inspector_agent: Some(agent),
         })
     }
     pub fn send(&self, command: impl Into<String>) {
@@ -194,15 +200,25 @@ impl Drop for Session {
         // EOF lets the helper terminate its launched VM or detach from an attached VM.
         let (replacement, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.tx, replacement));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            thread::sleep(std::time::Duration::from_millis(10));
+        let child = self.child.take();
+        let agent = self.inspector_agent.take();
+        if let Some(mut child) = child {
+            let _ = thread::Builder::new()
+                .name("jf-session-cleanup".into())
+                .spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline {
+                        if child.try_wait().ok().flatten().is_some() {
+                            drop(agent);
+                            return;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(agent);
+                });
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 pub fn disassemble(classpath: String, class: String, tx: Sender<Reply>) {

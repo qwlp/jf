@@ -115,19 +115,28 @@ impl Debugger {
                                     }
                                 }
                             }))
-                            .child(
+                            .child({
+                                let (status_label, status_color) = self.source_breakpoint_status(bp);
                                 div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(self.theme.color(self.source_breakpoint_status(bp).1)),
-                            )
-                            .child(div().flex_1().min_w_0().truncate().child(bp.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(self.theme.color("muted"))
-                                    .child(self.source_breakpoint_status(bp).0),
-                            )
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(self.theme.color(status_color)),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(bp.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.theme.color("muted"))
+                                            .child(status_label),
+                                    )
+                            })
                             .child(
                                 div()
                                     .id(("delete-breakpoint", i))
@@ -292,13 +301,9 @@ impl Debugger {
                                     )
                                     .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
                                         window.focus(&s.focus);
-                                        if source_mode {
-                                            if event.modifiers().alt {
-                                                s.run_to_line(n);
-                                            } else {
-                                                s.sync_target_for_active_source(false, false, cx);
-                                                s.toggle_breakpoint(n);
-                                            }
+                                        if source_mode && !event.modifiers().alt {
+                                            s.sync_target_for_active_source(false, false, cx);
+                                            s.toggle_breakpoint(n);
                                             cx.notify();
                                         }
                                     })),
@@ -346,7 +351,7 @@ impl Debugger {
                                 cx.listener(move |s, event: &MouseDownEvent, window, cx| {
                                     if source_mode && event.modifiers.alt {
                                         window.focus(&s.focus);
-                                        s.run_to_line(n);
+                                        s.run_to_line(n, cx);
                                         cx.notify();
                                         cx.stop_propagation();
                                     }

@@ -13,6 +13,9 @@ public final class JfDebugger {
     private final JfInspector inspector = new JfInspector();
     private final Map<String, List<BreakpointRequest>> breakpoints = new LinkedHashMap<>();
     private final List<BreakpointRequest> temporaryBreakpoints = new ArrayList<>();
+    private String pendingUntilClass;
+    private int pendingUntilLine;
+    private ThreadReference pendingUntilThread;
     private final Set<String> watchedClasses = new HashSet<>();
     private final Map<String, ExceptionRequest> exceptions = new LinkedHashMap<>();
     private VirtualMachine vm;
@@ -45,9 +48,13 @@ public final class JfDebugger {
         try (ServerSocketChannel server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
             server.bind(UnixDomainSocketAddress.of(args[0]));
             Thread inspection = new Thread(() -> {
-                try (SocketChannel socket = server.accept()) {
-                    debugger.inspector.serve(Channels.newInputStream(socket), Channels.newOutputStream(socket));
-                } catch (IOException ignored) { }
+                while (!debugger.closed) {
+                    try (SocketChannel socket = server.accept()) {
+                        debugger.inspector.serve(Channels.newInputStream(socket), Channels.newOutputStream(socket));
+                    } catch (IOException ignored) {
+                        if (debugger.closed) break;
+                    }
+                }
             }, "jf-inspection");
             inspection.setDaemon(true); inspection.start();
             if (Boolean.parseBoolean(args[3])) debugger.attach();
@@ -109,13 +116,16 @@ public final class JfDebugger {
     }
     private void initialize() {
         inspector.vm = vm;
-        for (String key : breakpoints.keySet()) watchClass(breakpointClass(key));
-        for (String name : exceptions.keySet()) watchClass(name);
-        for (ReferenceType type : vm.allClasses()) {
-            if (exceptions.containsKey(type.name())) bindException(type);
-            for (String key : breakpoints.keySet()) {
+        for (String key : breakpoints.keySet()) {
+            String className = breakpointClass(key);
+            watchClass(className);
+            for (ReferenceType type : vm.classesByName(className)) {
                 try { bind(key, type); } catch (Exception error) { emit("error", error.toString(), JfInspector.obj("kind", "error"), false); }
             }
+        }
+        for (String name : exceptions.keySet()) {
+            watchClass(name);
+            for (ReferenceType type : vm.classesByName(name)) bindException(type);
         }
         Thread events = new Thread(this::events, "jf-jdi-events"); events.setDaemon(true); events.start();
     }
@@ -141,11 +151,19 @@ public final class JfDebugger {
                         if (event instanceof VMStartEvent start && attached) {
                             thread = start.thread(); frame = 0; paused = true; stop = true;
                         } else if (event instanceof ClassPrepareEvent prepared) {
+                            ReferenceType preparedType = prepared.referenceType();
                             for (String key : breakpoints.keySet()) {
-                                try { bind(key, prepared.referenceType()); }
+                                try { bind(key, preparedType); }
                                 catch (Exception error) { emit("error", error.toString(), JfInspector.obj("kind", "error"), false); }
                             }
-                            if (exceptions.containsKey(prepared.referenceType().name())) bindException(prepared.referenceType());
+                            if (exceptions.containsKey(preparedType.name())) bindException(preparedType);
+                            if (pendingUntilClass != null && (preparedType.name().equals(pendingUntilClass)
+                                || preparedType.name().startsWith(pendingUntilClass + "$"))) {
+                                try {
+                                    List<Location> locs = preparedType.locationsOfLine(pendingUntilLine);
+                                    if (!locs.isEmpty()) armTemporaryBreakpoints(locs, pendingUntilThread);
+                                } catch (AbsentInformationException ignored) { }
+                            }
                         } else if (event instanceof LocatableEvent located) {
                             thread = located.thread(); frame = 0; paused = true; stop = true;
                             clearTemporaryRequests();
@@ -172,17 +190,21 @@ public final class JfDebugger {
     private Map<String, Object> state(String kind) {
         Map<String, Object> result = JfInspector.obj("kind", kind, "thread", thread == null ? "" : Long.toString(thread.uniqueID()),
             "frame", frame + 1, "breakpoints", new ArrayList<>(breakpoints.keySet()));
-        if (paused && thread != null && List.of("ready", "paused", "frame").contains(kind)) {
+        if (paused && thread != null && (kind.equals("ready") || kind.equals("paused") || kind.equals("frame"))) {
             try {
-                List<Object> frames = new ArrayList<>(); int index = 1;
-                for (StackFrame f : thread.frames()) {
-                    Map<String, Object> item = location(f.location()); item.put("index", index++);
-                    String source; try { source = f.location().sourceName(); } catch (AbsentInformationException e) { source = "Unknown source"; }
-                    item.put("description", f.location().declaringType().name() + "." + f.location().method().name()
-                        + " (" + source + ":" + f.location().lineNumber() + ")"); frames.add(item);
+                List<StackFrame> stack = thread.frames();
+                List<Object> frames = new ArrayList<>(stack.size()); int index = 1;
+                Location activeLoc = null;
+                for (int i = 0; i < stack.size(); i++) {
+                    Location loc = stack.get(i).location();
+                    if (i == frame) activeLoc = loc;
+                    Map<String, Object> item = location(loc); item.put("index", index++);
+                    String source; try { source = loc.sourceName(); } catch (AbsentInformationException e) { source = "Unknown source"; }
+                    item.put("description", loc.declaringType().name() + "." + loc.method().name()
+                        + " (" + source + ":" + loc.lineNumber() + ")"); frames.add(item);
                 }
                 result.put("stack", frames);
-                result.put("location", location(thread.frame(frame).location()));
+                if (activeLoc != null) result.put("location", location(activeLoc));
             } catch (Exception ignored) { }
         }
         return result;
@@ -216,6 +238,9 @@ public final class JfDebugger {
         return true;
     }
     private void clearTemporaryRequests() {
+        pendingUntilClass = null;
+        pendingUntilLine = 0;
+        pendingUntilThread = null;
         if (vm == null) return;
         for (StepRequest request : new ArrayList<>(vm.eventRequestManager().stepRequests()))
             vm.eventRequestManager().deleteEventRequest(request);
@@ -328,9 +353,10 @@ public final class JfDebugger {
                     if (colon < 1 || Integer.parseInt(key.substring(colon + 1)) < 1) throw new IllegalArgumentException("Use stop at Class:line");
                 } else if (key.lastIndexOf('.') < 1) throw new IllegalArgumentException("Use stop in Class.method");
                 breakpoints.computeIfAbsent(key, ignored -> new ArrayList<>());
-                watchClass(breakpointClass(key));
+                String bpClass = breakpointClass(key);
+                watchClass(bpClass);
                 boolean bound = false;
-                if (vm != null) for (ReferenceType type : vm.allClasses()) bound |= bind(key, type);
+                if (vm != null) for (ReferenceType type : vm.classesByName(bpClass)) bound |= bind(key, type);
                 text = bound ? "Set breakpoint " + key : "Deferring breakpoint " + key;
             } else if (command.startsWith("clear ")) {
                 List<BreakpointRequest> requests = breakpoints.remove(command.substring(6).trim());
@@ -378,12 +404,26 @@ public final class JfDebugger {
                 }
                 if (lineNumber < 1) throw new IllegalArgumentException("Use until [Class:]line");
                 List<Location> locations = new ArrayList<>();
-                for (ReferenceType type : vm.classesByName(className)) {
+                List<ReferenceType> matchingTypes = new ArrayList<>(vm.classesByName(className));
+                for (ReferenceType type : new ArrayList<>(matchingTypes)) {
+                    matchingTypes.addAll(type.nestedTypes());
+                }
+                for (ReferenceType type : matchingTypes) {
                     try { locations.addAll(type.locationsOfLine(lineNumber)); } catch (AbsentInformationException ignored) { }
                 }
-                if (locations.isEmpty()) throw new IllegalArgumentException("No executable code at " + className + ":" + lineNumber);
                 clearTemporaryRequests();
-                armTemporaryBreakpoints(locations, thread);
+                if (!locations.isEmpty()) {
+                    armTemporaryBreakpoints(locations, thread);
+                } else if (matchingTypes.isEmpty()) {
+                    // Target class is not loaded yet; defer temporary breakpoint until ClassPrepareEvent.
+                    pendingUntilClass = className;
+                    pendingUntilLine = lineNumber;
+                    pendingUntilThread = thread;
+                    watchClass(className);
+                    watchClass(className + "$*");
+                } else {
+                    throw new IllegalArgumentException("No executable code at " + className + ":" + lineNumber);
+                }
                 active = "until"; paused = false; thread = null; frame = 0; vm.resume(); kind = "running";
             } else if (List.of("step", "next", "step up", "stepi").contains(command)) {
                 requirePause();
@@ -394,8 +434,10 @@ public final class JfDebugger {
                 active = command; paused = false; thread = null; frame = 0; vm.resume(); kind = "running";
             } else if (command.equals("suspend")) {
                 if (vm == null || paused) throw new IllegalStateException("Target is not running");
-                vm.suspend(); thread = vm.allThreads().stream().filter(t -> safeFrames(t) > 0 && t.name().equals("main")).findFirst()
-                    .orElseGet(() -> vm.allThreads().stream().filter(t -> safeFrames(t) > 0).findFirst().orElse(null));
+                vm.suspend();
+                List<ThreadReference> all = vm.allThreads();
+                thread = all.stream().filter(t -> t.name().equals("main") && safeFrames(t) > 0).findFirst()
+                    .orElseGet(() -> all.stream().filter(t -> safeFrames(t) > 0).findFirst().orElse(null));
                 paused = true; frame = 0; kind = "paused";
             } else if (command.startsWith("up") || command.startsWith("down")) {
                 requirePause(); String[] parts = command.split("\\s+");
@@ -416,8 +458,10 @@ public final class JfDebugger {
             } else if (command.equals("where") || command.equals("wherei")) { requirePause(); kind = "frame"; }
             else if (command.equals("locals")) {
                 StackFrame f = currentFrame();
-                List<String> locals = new ArrayList<>();
-                for (LocalVariable variable : f.visibleVariables()) locals.add(variable.name() + " = " + f.getValue(variable));
+                List<LocalVariable> vars = f.visibleVariables();
+                Map<LocalVariable, Value> vals = f.getValues(vars);
+                List<String> locals = new ArrayList<>(vars.size());
+                for (LocalVariable variable : vars) locals.add(variable.name() + " = " + vals.get(variable));
                 text = String.join("\n", locals);
             } else if (command.startsWith("print ") || command.startsWith("dump ")) {
                 synchronized (inspector) { inspector.frame = currentFrame(); text = String.valueOf(inspector.evaluate(command.substring(command.indexOf(' ') + 1))); }

@@ -8,68 +8,119 @@ pub struct FuzzyMatch {
     pub positions: Vec<usize>,
 }
 
+/// Pre-lowercased fuzzy matcher to avoid per-candidate query allocations.
+pub struct FuzzyMatcher {
+    q_chars: Vec<char>,
+}
+
+impl FuzzyMatcher {
+    pub fn new(query: &str) -> Self {
+        let q_chars = query
+            .trim()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect();
+        Self { q_chars }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.q_chars.is_empty()
+    }
+
+    pub fn score(&self, candidate: &str) -> Option<FuzzyMatch> {
+        if self.q_chars.is_empty() {
+            return Some(FuzzyMatch {
+                score: 0,
+                positions: Vec::new(),
+            });
+        }
+        // Fast zero-allocation subsequence pre-check.
+        let mut qi = 0;
+        for ch in candidate.chars() {
+            let lower = ch.to_lowercase().next().unwrap_or(ch);
+            if lower == self.q_chars[qi] {
+                qi += 1;
+                if qi == self.q_chars.len() {
+                    break;
+                }
+            }
+        }
+        if qi != self.q_chars.len() {
+            return None;
+        }
+
+        let filename_start = candidate.rfind('/').map(|i| i + 1).unwrap_or(0);
+        // Score both full path and filename-only (preferring filename match if it matches).
+        let full = self.score_from(candidate, 0, filename_start);
+        if filename_start > 0 {
+            if let Some(fname_match) = self.score_from(candidate, filename_start, filename_start) {
+                if full.as_ref().is_none_or(|f| fname_match.score >= f.score) {
+                    return Some(fname_match);
+                }
+            }
+        }
+        full
+    }
+
+    fn score_from(&self, candidate: &str, start_byte: usize, filename_start: usize) -> Option<FuzzyMatch> {
+        let mut qi = 0;
+        let mut positions = Vec::with_capacity(self.q_chars.len());
+        let mut score: i32 = 0;
+        let mut prev_match_ci: Option<usize> = None;
+        let mut prev_char: Option<char> = if start_byte > 0 {
+            candidate[..start_byte].chars().next_back()
+        } else {
+            None
+        };
+
+        for (ci, (rel_idx, orig)) in candidate[start_byte..].char_indices().enumerate() {
+            let byte_idx = start_byte + rel_idx;
+            let lower = orig.to_lowercase().next().unwrap_or(orig);
+            if qi < self.q_chars.len() && lower == self.q_chars[qi] {
+                positions.push(byte_idx);
+                let mut bonus = 10;
+                if byte_idx >= filename_start {
+                    bonus += 15;
+                }
+                if byte_idx == filename_start || byte_idx == 0 {
+                    bonus += 25;
+                } else if let Some(prev) = prev_char {
+                    if matches!(prev, '/' | '\\' | '_' | '-' | '.' | ' ') {
+                        bonus += 18;
+                    } else if orig.is_uppercase() && prev.is_lowercase() {
+                        bonus += 16;
+                    }
+                }
+                if let Some(prev_ci) = prev_match_ci {
+                    if ci == prev_ci + 1 {
+                        bonus += 20;
+                    } else {
+                        bonus -= ((ci - prev_ci) as i32).min(10);
+                    }
+                }
+                score += bonus;
+                prev_match_ci = Some(ci);
+                qi += 1;
+                if qi == self.q_chars.len() {
+                    break;
+                }
+            }
+            prev_char = Some(orig);
+        }
+
+        if qi == self.q_chars.len() {
+            score -= (candidate.len() as i32) / 4;
+            Some(FuzzyMatch { score, positions })
+        } else {
+            None
+        }
+    }
+}
+
 /// Fuzzy-match `query` against `candidate` (case-insensitive ASCII/UTF-8),
 /// returning a score and byte-index positions of matched characters for highlighting.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Some(FuzzyMatch {
-            score: 0,
-            positions: Vec::new(),
-        });
-    }
-    let q_chars: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let c_chars: Vec<(usize, char, char)> = candidate
-        .char_indices()
-        .map(|(byte_idx, ch)| (byte_idx, ch, ch.to_lowercase().next().unwrap_or(ch)))
-        .collect();
-
-    let mut qi = 0;
-    let mut positions = Vec::with_capacity(q_chars.len());
-    let mut score: i32 = 0;
-    let mut prev_match_ci: Option<usize> = None;
-
-    // Locate filename boundary so matches in the filename score much higher than directory matches.
-    let filename_start = candidate.rfind('/').map(|i| i + 1).unwrap_or(0);
-
-    for (ci, &(byte_idx, orig, lower)) in c_chars.iter().enumerate() {
-        if qi < q_chars.len() && lower == q_chars[qi] {
-            positions.push(byte_idx);
-            let mut bonus = 10;
-            if byte_idx >= filename_start {
-                bonus += 15;
-            }
-            if byte_idx == filename_start || byte_idx == 0 {
-                bonus += 25;
-            } else if ci > 0 {
-                let prev = c_chars[ci - 1].1;
-                if matches!(prev, '/' | '\\' | '_' | '-' | '.' | ' ') {
-                    bonus += 18;
-                } else if orig.is_uppercase() && prev.is_lowercase() {
-                    // CamelCase word boundary
-                    bonus += 16;
-                }
-            }
-            if let Some(prev_ci) = prev_match_ci {
-                if ci == prev_ci + 1 {
-                    bonus += 20;
-                } else {
-                    bonus -= ((ci - prev_ci) as i32).min(10);
-                }
-            }
-            score += bonus;
-            prev_match_ci = Some(ci);
-            qi += 1;
-        }
-    }
-
-    if qi == q_chars.len() {
-        // Prefer shorter candidates on ties.
-        score -= (candidate.len() as i32) / 4;
-        Some(FuzzyMatch { score, positions })
-    } else {
-        None
-    }
+    FuzzyMatcher::new(query).score(candidate)
 }
 
 /// Render `text` with matched byte positions highlighted in the theme's accent color.
@@ -77,18 +128,20 @@ pub fn highlighted_text(text: &str, positions: &[usize], accent: gpui::Rgba) -> 
     if positions.is_empty() {
         return StyledText::new(SharedString::from(text.to_owned()));
     }
-    let mut spans = Vec::with_capacity(positions.len());
+    let style = HighlightStyle {
+        color: Some(accent.into()),
+        font_weight: Some(gpui::FontWeight::BOLD),
+        ..Default::default()
+    };
+    let mut spans: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     for &byte_idx in positions {
         if let Some(ch) = text.get(byte_idx..).and_then(|s| s.chars().next()) {
             let end = byte_idx + ch.len_utf8();
-            spans.push((
-                byte_idx..end,
-                HighlightStyle {
-                    color: Some(accent.into()),
-                    font_weight: Some(gpui::FontWeight::BOLD),
-                    ..Default::default()
-                },
-            ));
+            if let Some(last) = spans.last_mut().filter(|(r, _)| r.end == byte_idx) {
+                last.0.end = end;
+            } else {
+                spans.push((byte_idx..end, style));
+            }
         }
     }
     StyledText::new(SharedString::from(text.to_owned())).with_highlights(spans)
@@ -118,15 +171,31 @@ const IGNORED_DIRS: &[&str] = &[
 /// Recursively collect source files under `roots` (capped for responsiveness).
 pub fn index_workspace_files(roots: &[PathBuf], max_files: usize) -> Vec<IndexedFile> {
     let mut results = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let cwd = std::env::current_dir()
+        .and_then(|p| p.canonicalize())
+        .unwrap_or_default();
+
+    // Canonicalize roots once and skip roots that are subdirectories of another root.
+    let mut canon_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .collect();
+    canon_roots.sort();
+    canon_roots.dedup();
+    let mut pruned_roots: Vec<PathBuf> = Vec::new();
+    for r in canon_roots {
+        if !pruned_roots.iter().any(|parent| r.starts_with(parent)) {
+            pruned_roots.push(r);
+        }
+    }
 
     fn walk(
         dir: &Path,
         cwd: &Path,
         depth: usize,
         max_files: usize,
-        seen: &mut std::collections::BTreeSet<PathBuf>,
+        seen: &mut std::collections::HashSet<PathBuf>,
         out: &mut Vec<IndexedFile>,
     ) {
         if depth > 12 || out.len() >= max_files {
@@ -151,12 +220,10 @@ pub fn index_workspace_files(roots: &[PathBuf], max_files: usize) -> Vec<Indexed
                 }
                 walk(&path, cwd, depth + 1, max_files, seen, out);
             } else if ft.is_file() {
-                let is_java = path.extension().is_some_and(|e| e == "java");
-                if !is_java {
+                if !path.extension().is_some_and(|e| e == "java") {
                     continue;
                 }
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                if !seen.insert(canonical) {
+                if !seen.insert(path.clone()) {
                     continue;
                 }
                 let display = path
@@ -178,10 +245,8 @@ pub fn index_workspace_files(roots: &[PathBuf], max_files: usize) -> Vec<Indexed
         }
     }
 
-    for root in roots {
-        if root.exists() {
-            walk(root, &cwd, 0, max_files, &mut seen, &mut results);
-        }
+    for root in &pruned_roots {
+        walk(root, &cwd, 0, max_files, &mut seen, &mut results);
     }
     results.sort_by(|a, b| a.display.cmp(&b.display));
     results

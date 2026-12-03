@@ -194,6 +194,7 @@ fn runtime_listing_keeps_its_address_origin() {
         start: 0x1000,
         end: 0x1100,
         instructions: vec![0x1000, 0x1004, 0x1007],
+        ..Default::default()
     };
     assert_eq!(window.range(0x1004, None), (0x1000, 0x1100));
     assert_eq!(window.range(0x1007, None), (0x1000, 0x1100));

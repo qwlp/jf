@@ -23,6 +23,7 @@ fn menu_commands(name: &str) -> Vec<(&'static str, &'static str, &'static str)> 
             ("Source", "editor:Source", ""),
             ("Disassembly", "disasm", ""),
             ("Native Assembly", "native-pane", ""),
+            ("Visualizer", "editor:Visualizer", ""),
         ],
         "Targets" => vec![
             ("Use open file as target", "use-current-file", ""),
@@ -36,12 +37,13 @@ fn menu_commands(name: &str) -> Vec<(&'static str, &'static str, &'static str)> 
             ("Restart", "launch", ""),
             ("Halt", "suspend", "F6"),
             ("Kill session", "end", ""),
+            ("Step Back", "step-back", "Shift F10"),
             ("Step Over", "next", "F10"),
             ("Step Into", "step", "F11"),
             ("Step Instruction", "stepi", "Ctrl F11"),
             ("Step Out", "step up", "Shift F11"),
             ("Step Out of Loop", "step out-loop", "Alt F10"),
-            ("Run to Line (Alt+Click line)", "noop", "Alt Click"),
+            ("Run / Jump to Line (Alt+Click line)", "noop", "Alt Click"),
         ],
         _ => vec![("Debugger command help", "debugger-help", "")],
     }
@@ -179,10 +181,57 @@ impl Debugger {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .child(self.control("back", "", "step-back", cx))
                     .child(self.control("over", "", "next", cx))
                     .child(self.control("into", "", "step", cx))
                     .child(self.control("out", "", "step up", cx))
-                    .child(self.control("return-code", "", "step out-loop", cx)),
+                    .child(self.control("return-code", "", "step out-loop", cx))
+                    .when_some(
+                        self.history
+                            .is_replaying()
+                            .then(|| self.history.position())
+                            .flatten(),
+                        |bar, (pos, total)| {
+                            bar.child(
+                                div()
+                                    .id("history-live-pill")
+                                    .ml_2()
+                                    .h(px(22.))
+                                    .px_2()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(self.theme.color("orange"))
+                                    .bg(blend(
+                                        self.theme.color("background"),
+                                        self.theme.color("orange"),
+                                        0.18,
+                                    ))
+                                    .hover(|s| {
+                                        s.bg(blend(
+                                            self.theme.color("background"),
+                                            self.theme.color("orange"),
+                                            0.30,
+                                        ))
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(self.theme.color("orange"))
+                                    .child(format!("History {pos}/{total}"))
+                                    .child(
+                                        div()
+                                            .text_color(self.theme.color("foreground"))
+                                            .child("Live"),
+                                    )
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.act("history-live", cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -423,7 +472,7 @@ impl Debugger {
                                                 .truncate()
                                                 .text_xs()
                                                 .text_color(self.theme.color("muted"))
-                                                .child(format!("· {classpath_preview}")),
+                                                .child(format!("({classpath_preview})")),
                                         )
                                     })
                                     .on_click(cx.listener(|s, _, _, cx| {
@@ -487,20 +536,27 @@ impl Debugger {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .id("console")
-                    .track_scroll(&self.console_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .p_2()
-                    .text_xs()
-                    .children(
-                        self.log_lines
-                            .iter()
-                            .cloned()
-                            .map(|l| div().min_h(px(18.)).child(l)),
-                    ),
+                uniform_list(
+                    "console",
+                    self.log_lines.len(),
+                    cx.processor(|s, range: std::ops::Range<usize>, _, _| {
+                        range
+                            .map(|i| {
+                                let line = s.log_lines.get(i).cloned().unwrap_or_default();
+                                div()
+                                    .h(px(18.))
+                                    .px_2()
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .child(line)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.console_scroll.clone())
+                .flex_1()
+                .min_h_0()
+                .py_1(),
             )
             .child(
                 div()
